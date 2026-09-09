@@ -1,0 +1,39 @@
+name: release-signoff
+description: Assess a release against the policy, get a human yes, then tag it.
+scope: [qa]
+inputs:
+  version: { type: string }
+steps:
+  assess:
+    agent:
+      prompt: >
+        Use your read tool to read qa/release-policy.md, and weigh the latest
+        synced test report under qa/extracted/test-reports/ if one is
+        present. Recommend whether version ${{ inputs.version }} should ship.
+        Answer with JSON: recommendation (ship or hold) and summary (one
+        sentence citing the policy).
+      tools: []
+      output:
+        type: json_schema
+        schema:
+          type: object
+          properties:
+            recommendation: { enum: [ship, hold] }
+            summary: { type: string }
+          required: [recommendation, summary]
+  approve:
+    ask:
+      humanOnly: true
+      schema:
+        type: object
+        properties:
+          decision: { enum: [approve, reject] }
+        required: [decision]
+    depends: [assess]
+  execute:
+    route: qa://approve-release
+    with:
+      version: "${{ inputs.version }}"
+      decision: "${{ steps.approve.answer.decision }}"
+      reason: "${{ steps.assess.output.summary }}"
+    depends: [approve]

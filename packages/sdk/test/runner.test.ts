@@ -1,0 +1,647 @@
+import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import type { ScopeSet } from '../src/index.js';
+import type {
+  ClientRow,
+  ClientsHost,
+  ConsumeResult,
+  IdentityHost,
+  ModelProvider,
+  ModelRequest,
+  ModelTurn,
+  ParkedAsk,
+  RunEvent,
+  RunFilter,
+  RunSummary,
+} from '../src/hosts.js';
+import { KindRegistry, type Kind } from '../src/runtime/registry.js';
+import { Runner, type RunnerDeps } from '../src/runtime/runner.js';
+import { defineTool, type ToolDefinition } from '../src/runtime/tool-runtime.js';
+import { parseWorkflowFile } from '../src/runtime/workflow-file.js';
+
+// ---------- test-local stubs ----------
+
+class MemoryRunStore {
+  readonly events = new Map<string, RunEvent[]>();
+  readonly summaries = new Map<string, RunSummary>();
+  readonly parked = new Map<string, ParkedAsk>();
+  readonly answered = new Map<string, unknown>();
+
+  async append(runId: string, event: RunEvent): Promise<void> {
+    const list = this.events.get(runId) ?? [];
+    list.push(event);
+    this.events.set(runId, list);
+  }
+  async read(runId: string): Promise<RunEvent[]> {
+    return [...(this.events.get(runId) ?? [])];
+  }
+  async list(filter?: RunFilter): Promise<RunSummary[]> {
+    let out = [...this.summaries.values()];
+    if (filter?.kind !== undefined) out = out.filter((s) => s.kind === filter.kind);
+    if (filter?.status !== undefined) out = out.filter((s) => s.status === filter.status);
+    if (filter?.limit !== undefined) out = out.slice(0, filter.limit);
+    return out;
+  }
+  async put(summary: RunSummary): Promise<void> {
+    this.summaries.set(summary.runId, { ...summary });
+  }
+  async get(runId: string): Promise<RunSummary | null> {
+    return this.summaries.get(runId) ?? null;
+  }
+  async park(ask: ParkedAsk): Promise<void> {
+    this.parked.set(ask.askId, ask);
+  }
+  async ask(askId: string): Promise<ParkedAsk | null> {
+    return this.parked.get(askId) ?? null;
+  }
+  async asks(filter?: { runId?: string; pending?: boolean }): Promise<ParkedAsk[]> {
+    let out = [...this.parked.values()];
+    if (filter?.runId !== undefined) out = out.filter((a) => a.runId === filter.runId);
+    if (filter?.pending === true) out = out.filter((a) => !this.answered.has(a.askId));
+    return out;
+  }
+  async consume(askId: string, answer: unknown): Promise<ConsumeResult> {
+    if (this.answered.has(askId)) return 'already_answered';
+    this.answered.set(askId, answer);
+    return 'consumed';
+  }
+}
+
+class StubClients implements ClientsHost {
+  readonly calls: [string, string, unknown][] = [];
+  constructor(private readonly rows: string[]) {}
+  describe(): ClientRow[] {
+    return this.rows.map((row) => ({ row, methods: [] }));
+  }
+  async call(row: string, method: string, args: unknown): Promise<unknown> {
+    this.calls.push([row, method, args]);
+    return { ok: true, row, method };
+  }
+}
+
+class ScriptedModel implements ModelProvider {
+  readonly requests: ModelRequest[] = [];
+  constructor(private readonly turns: ModelTurn[]) {}
+  async complete(req: ModelRequest): Promise<ModelTurn> {
+    this.requests.push(req);
+    const turn = this.turns.shift();
+    if (turn === undefined) throw new Error('model script exhausted');
+    return turn;
+  }
+}
+
+interface HarnessOpts {
+  registry: KindRegistry;
+  users?: Record<string, string[]>;
+  revoked?: string[];
+  clientRows?: string[];
+  model?: ModelProvider;
+  store?: MemoryRunStore;
+  now?: () => number;
+  readFile?: RunnerDeps['readFile'];
+}
+
+function harness(opts: HarnessOpts) {
+  const store = opts.store ?? new MemoryRunStore();
+  const users = opts.users ?? { alice: ['qa'], bob: [] };
+  const revoked = opts.revoked ?? [];
+  const clients = new StubClients(opts.clientRows ?? ['ci']);
+  const identity: IdentityHost = {
+    async resolveScopes(id) {
+      return new Set(users[id] ?? []);
+    },
+    async isRevoked(id) {
+      return revoked.includes(id);
+    },
+  };
+  const deps: RunnerDeps = {
+    registry: opts.registry,
+    hosts: {
+      identity,
+      clients,
+      model:
+        opts.model ??
+        ({
+          async complete() {
+            throw new Error('no model scripted for this test');
+          },
+        } satisfies ModelProvider),
+      runs: store,
+    },
+    resolveScopes: async (principal: string) => new Set(users[principal.split(':')[1]!] ?? []),
+    readFile: opts.readFile ?? (async () => null),
+    askDefaultExpiryMs: 60_000,
+  };
+  if (opts.now !== undefined) deps.now = opts.now;
+  return { runner: new Runner(deps), store, clients, deps };
+}
+
+// ---------- fixtures ----------
+
+function routeKind(uri: string, tool: ToolDefinition): Kind {
+  return { type: 'route', uri, scope: [tool.scope], description: tool.description, tool };
+}
+
+function workflowKind(uri: string, name: string, yaml: string): Kind {
+  const { workflow, errors } = parseWorkflowFile(`qa/workflows/${name}.yaml`, yaml);
+  if (workflow === null) throw new Error(`bad workflow fixture: ${JSON.stringify(errors)}`);
+  return { type: 'workflow', uri, scope: workflow.scope, description: workflow.description, workflow };
+}
+
+const releaseTool = defineTool({
+  name: 'release',
+  description: 'Release an order.',
+  scope: 'qa',
+  clients: ['ci'],
+  input: z.object({
+    orderId: z.string(),
+    amount: z.number().optional(),
+    decision: z.string().optional(),
+  }),
+  async run(input, ctx) {
+    const res = await ctx.clients['ci']!('release.create', input);
+    ctx.log('release issued');
+    return { released: true, res };
+  },
+});
+
+const lookupTool = defineTool({
+  name: 'order-lookup',
+  description: 'Look an order up.',
+  scope: 'qa',
+  clients: [],
+  input: z.object({ orderId: z.string() }),
+  async run(input) {
+    return { orderId: (input as { orderId: string }).orderId, total: 42 };
+  },
+});
+
+const APPROVAL_YAML = `
+name: approval
+description: Ask a human, then release.
+scope: [qa]
+inputs:
+  orderId: { type: string }
+steps:
+  approve:
+    ask:
+      humanOnly: true
+      answerScope: [qa]
+      schema:
+        type: object
+        properties:
+          decision: { enum: [approve, reject] }
+        required: [decision]
+  execute:
+    route: qa://release
+    with:
+      orderId: \${{ inputs.orderId }}
+      decision: \${{ steps.approve.answer.decision }}
+    depends: [approve]
+`;
+
+const RECOMMEND_YAML = `
+name: recommend
+description: Recommend a release amount.
+scope: [qa]
+inputs:
+  orderId: { type: string }
+steps:
+  recommend:
+    agent:
+      prompt: Recommend a release amount for order \${{ inputs.orderId }}.
+      tools: [qa://order-lookup]
+      output:
+        type: json_schema
+        schema:
+          type: object
+          properties:
+            amount: { type: number }
+          required: [amount]
+`;
+
+function qaRegistry(): KindRegistry {
+  const registry = new KindRegistry();
+  registry.register(routeKind('qa://release', releaseTool));
+  registry.register(routeKind('qa://order-lookup', lookupTool));
+  registry.register(workflowKind('qa://approval', 'approval', APPROVAL_YAML));
+  registry.register(workflowKind('qa://recommend', 'recommend', RECOMMEND_YAML));
+  return registry;
+}
+
+const eventTypes = (store: MemoryRunStore, runId: string): string[] =>
+  (store.events.get(runId) ?? []).map((e) => e.type);
+
+function thrownCode(fn: () => unknown): string | undefined {
+  try {
+    fn();
+    return undefined;
+  } catch (e) {
+    return (e as { code?: string }).code;
+  }
+}
+
+// ---------- KindRegistry ----------
+
+describe('KindRegistry', () => {
+  it('registers, gets, and refuses a duplicate uri as tool_collision', () => {
+    const registry = new KindRegistry();
+    registry.register(routeKind('qa://release', releaseTool));
+    expect(registry.get('qa://release')?.type).toBe('route');
+    expect(registry.get('qa://nope')).toBeNull();
+    expect(thrownCode(() => registry.register(routeKind('qa://release', releaseTool)))).toBe(
+      'tool_collision',
+    );
+  });
+
+  it('replaceAll swaps the whole table atomically', () => {
+    const registry = new KindRegistry();
+    registry.register(routeKind('qa://release', releaseTool));
+    registry.replaceAll([routeKind('qa://order-lookup', lookupTool)]);
+    expect(registry.get('qa://release')).toBeNull();
+    expect(registry.all().map((k) => k.uri)).toEqual(['qa://order-lookup']);
+    expect(
+      thrownCode(() =>
+        registry.replaceAll([
+          routeKind('qa://release', releaseTool),
+          routeKind('qa://release', releaseTool),
+        ]),
+      ),
+    ).toBe('tool_collision');
+    // the failed swap left the old table in place
+    expect(registry.all().map((k) => k.uri)).toEqual(['qa://order-lookup']);
+  });
+});
+
+// ---------- dispatch: pre-run failures ----------
+
+describe('dispatch pre-run failures', () => {
+  it('scope_denied before a run exists: synthetic runId, zero events', async () => {
+    const { runner, store } = harness({ registry: qaRegistry() });
+    const result = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:bob');
+    expect(result.status).toBe('failed');
+    if (result.status !== 'failed') throw new Error('unreachable');
+    expect(result.error.code).toBe('scope_denied');
+    expect(result.error.hint).not.toBe('');
+    expect(store.events.size).toBe(0);
+    expect(store.summaries.size).toBe(0);
+  });
+
+  it('unknown kind and invalid principal fail the same way', async () => {
+    const { runner, store } = harness({ registry: qaRegistry() });
+    const unknown = await runner.dispatch('qa://nope', {}, 'user:alice');
+    expect(unknown).toMatchObject({ status: 'failed', error: { code: 'unknown_kind' } });
+    const bad = await runner.dispatch('qa://release', {}, 'wizard:merlin');
+    expect(bad).toMatchObject({ status: 'failed', error: { code: 'invalid_principal' } });
+    expect(store.events.size).toBe(0);
+  });
+
+  it('a revoked user is the empty scope set, not an error', async () => {
+    const { runner } = harness({ registry: qaRegistry(), revoked: ['alice'] });
+    const result = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'scope_denied' } });
+  });
+});
+
+// ---------- routes ----------
+
+describe('route dispatch', () => {
+  it('golden path: events in order, client.call recorded, summary done', async () => {
+    const { runner, store, clients } = harness({ registry: qaRegistry() });
+    const result = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:alice');
+    expect(result.status).toBe('done');
+    if (result.status !== 'done') throw new Error('unreachable');
+    expect(result.output).toMatchObject({ released: true });
+
+    const types = eventTypes(store, result.runId);
+    expect(types.slice(0, 2)).toEqual(['run.started', 'step.started']);
+    expect(types[types.length - 1]).toBe('run.finished');
+    const events = store.events.get(result.runId)!;
+    const clientCall = events.find((e) => e.type === 'client.call' && e.data['row'] === 'ci');
+    expect(clientCall?.data).toMatchObject({ step: 'run', tool: 'qa://release', method: 'release.create' });
+    expect(events.some((e) => e.type === 'tool.log' && e.data['log'] === 'release issued')).toBe(true);
+    expect(clients.calls).toEqual([['ci', 'release.create', { orderId: 'o-1' }]]);
+    expect(store.summaries.get(result.runId)).toMatchObject({ status: 'done', kind: 'qa://release' });
+  });
+
+  it('invalid input fails without starting a run', async () => {
+    const { runner, store } = harness({ registry: qaRegistry() });
+    const result = await runner.dispatch('qa://release', { orderId: 7 }, 'user:alice');
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+    expect(store.events.size).toBe(0);
+  });
+
+  it('a declared client row the host does not describe fails at call time', async () => {
+    const ghostTool = defineTool({
+      name: 'ghost',
+      description: 'Calls a door the host never opened.',
+      scope: 'qa',
+      clients: ['mail'],
+      input: z.object({}),
+      async run(_input, ctx) {
+        return ctx.clients['mail']!('send', {});
+      },
+    });
+    const registry = qaRegistry();
+    registry.register(routeKind('qa://ghost', ghostTool));
+    const { runner, store } = harness({ registry }); // host describes only 'ci'
+    const result = await runner.dispatch('qa://ghost', {}, 'user:alice');
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'client_not_allowlisted' } });
+    expect(eventTypes(store, result.runId)).toContain('step.failed');
+    expect(store.summaries.get(result.runId)?.status).toBe('failed');
+  });
+
+  it('an undeclared row simply is not present in ctx.clients', async () => {
+    const introspect = defineTool({
+      name: 'introspect',
+      description: 'Reports its own doors.',
+      scope: 'qa',
+      clients: ['ci'],
+      input: z.object({}),
+      async run(_input, ctx) {
+        return { doors: Object.keys(ctx.clients) };
+      },
+    });
+    const registry = qaRegistry();
+    registry.register(routeKind('qa://introspect', introspect));
+    const { runner } = harness({ registry, clientRows: ['ci', 'mail'] });
+    const result = await runner.dispatch('qa://introspect', {}, 'user:alice');
+    expect(result).toMatchObject({ status: 'done', output: { doors: ['ci'] } });
+  });
+});
+
+// ---------- workflows: ask, resume, restart survival ----------
+
+describe('workflow asks', () => {
+  it('parks at the ask, then a FRESH runner over the same store resumes to done', async () => {
+    const store = new MemoryRunStore();
+    const first = harness({ registry: qaRegistry(), store });
+    const parked = await first.runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    expect(parked.status).toBe('waiting');
+    if (parked.status !== 'waiting') throw new Error('unreachable');
+    expect(parked.ask).toMatchObject({ step: 'approve', answerScope: ['qa'], humanOnly: true });
+    expect(store.summaries.get(parked.runId)?.status).toBe('waiting');
+    expect(eventTypes(store, parked.runId)).toContain('ask.parked');
+
+    // a user without the answerScope is refused; the ask stays pending
+    await expect(first.runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:bob'))
+      .rejects.toMatchObject({ code: 'scope_denied' });
+    // a system principal on a humanOnly ask is refused
+    await expect(first.runner.resume(parked.ask.askId, { decision: 'approve' }, 'system:cron'))
+      .rejects.toMatchObject({ code: 'human_resume_only' });
+    // an invalid answer is refused and does NOT consume
+    await expect(first.runner.resume(parked.ask.askId, { decision: 'maybe' }, 'user:alice'))
+      .rejects.toMatchObject({ code: 'invalid_input' });
+    expect(store.answered.size).toBe(0);
+
+    // restart-survival proof: a brand-new Runner, nothing but the store shared
+    const second = harness({ registry: qaRegistry(), store });
+    const done = await second.runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:alice');
+    expect(done.status).toBe('done');
+    if (done.status !== 'done') throw new Error('unreachable');
+    expect(done.runId).toBe(parked.runId);
+    expect(done.output).toMatchObject({ released: true });
+    // the route step received both the input and the answer, via replay
+    expect(second.clients.calls).toEqual([
+      ['ci', 'release.create', { orderId: 'o-1', decision: 'approve' }],
+    ]);
+    const types = eventTypes(store, parked.runId);
+    expect(types).toContain('ask.answered');
+    expect(types[types.length - 1]).toBe('run.finished');
+    expect(store.summaries.get(parked.runId)?.status).toBe('done');
+
+    // double resume: the first valid answer won
+    await expect(second.runner.resume(parked.ask.askId, { decision: 'reject' }, 'user:alice'))
+      .rejects.toMatchObject({ code: 'already_answered' });
+  });
+
+  it('an expired ask fails the run closed, via the injected clock', async () => {
+    let t = 0;
+    const { runner, store } = harness({ registry: qaRegistry(), now: () => t });
+    const parked = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    if (parked.status !== 'waiting') throw new Error('expected waiting');
+    expect(parked.ask.expiresAt).toBe(new Date(60_000).toISOString());
+
+    t = 60_001;
+    const result = await runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'expired', error: { code: 'ask_expired' } });
+    expect(result.status === 'expired' && result.error.hint).not.toBe('');
+    const types = eventTypes(store, parked.runId);
+    expect(types).toContain('ask.expired');
+    expect(types).toContain('step.failed');
+    expect(store.summaries.get(parked.runId)?.status).toBe('expired');
+  });
+
+  it('expireSweep expires every due ask and counts them', async () => {
+    let t = 0;
+    const { runner, store } = harness({ registry: qaRegistry(), now: () => t });
+    const a = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    const b = await runner.dispatch('qa://approval', { orderId: 'o-2' }, 'user:alice');
+    if (a.status !== 'waiting' || b.status !== 'waiting') throw new Error('expected waiting');
+
+    expect(await runner.expireSweep()).toBe(0); // nothing due yet
+    t = 120_000;
+    expect(await runner.expireSweep()).toBe(2);
+    expect(store.summaries.get(a.runId)?.status).toBe('expired');
+    expect(store.summaries.get(b.runId)?.status).toBe('expired');
+    expect(await runner.expireSweep()).toBe(0); // consumed — never expires twice
+  });
+});
+
+// ---------- agent steps ----------
+
+describe('agent steps', () => {
+  it('golden path: reads a file, calls a tool, outputs valid JSON', async () => {
+    const reads: [string[], string][] = [];
+    const model = new ScriptedModel([
+      { kind: 'tool_call', uri: 'engine://read', input: { path: 'qa/release-policy.md' } },
+      { kind: 'tool_call', uri: 'qa://order-lookup', input: { orderId: 'o-1' } },
+      { kind: 'output', output: { amount: 21 } },
+    ]);
+    const { runner, store } = harness({
+      registry: qaRegistry(),
+      model,
+      readFile: async (scopes: ScopeSet, rel: string) => {
+        reads.push([[...scopes], rel]);
+        return 'releases up to 100';
+      },
+    });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'done', output: { amount: 21 } });
+
+    // the read ran at the run's scopes
+    expect(reads).toEqual([[['qa'], 'qa/release-policy.md']]);
+    // the model saw the fixed toolbox: the step's route plus the built-in read
+    expect(model.requests[0]!.tools!.map((tool) => tool.uri)).toEqual([
+      'qa://order-lookup',
+      'engine://read',
+    ]);
+    expect(model.requests[0]!.messages[0]!.content).toContain('order o-1');
+    // tool results were fed back
+    expect(model.requests[1]!.messages.some((m) => m.content.includes('releases up to 100'))).toBe(true);
+    expect(model.requests[2]!.messages.some((m) => m.content.includes('"total":42'))).toBe(true);
+
+    const types = eventTypes(store, (result as { runId: string }).runId);
+    expect(types.filter((tp) => tp === 'agent.model_call')).toHaveLength(3);
+    expect(types).toContain('step.output');
+  });
+
+  it('invalid output retries ONCE with the validation error, then fails', async () => {
+    const model = new ScriptedModel([
+      { kind: 'output', output: { amount: 'a lot' } },
+      { kind: 'output', output: { reason: 'still wrong' } },
+    ]);
+    const { runner, store } = harness({ registry: qaRegistry(), model });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+
+    expect(model.requests).toHaveLength(2);
+    const retryMsg = model.requests[1]!.messages[model.requests[1]!.messages.length - 1]!;
+    expect(retryMsg.role).toBe('user');
+    expect(retryMsg.content).toContain('did not match the required schema');
+    expect(retryMsg.content).toContain('$.amount');
+    expect(store.summaries.get((result as { runId: string }).runId)?.status).toBe('failed');
+  });
+
+  it('a tool call to a workflow uri fails the step: no agent reaches another agent', async () => {
+    const model = new ScriptedModel([
+      { kind: 'tool_call', uri: 'qa://approval', input: { orderId: 'o-1' } },
+    ]);
+    const { runner } = harness({ registry: qaRegistry(), model });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'agent_tools_not_route' } });
+  });
+
+  it('the 8-turn cap fails the step with a hint naming the cap', async () => {
+    const model = new ScriptedModel(
+      Array.from({ length: 8 }, (): ModelTurn => ({
+        kind: 'tool_call',
+        uri: 'qa://order-lookup',
+        input: { orderId: 'o-1' },
+      })),
+    );
+    const { runner } = harness({ registry: qaRegistry(), model });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result.status).toBe('failed');
+    if (result.status !== 'failed') throw new Error('unreachable');
+    expect(result.error.code).toBe('invalid_input');
+    expect(result.error.message).toContain('8-turn cap');
+  });
+});
+
+// ---------- idempotency ----------
+
+describe('idempotency', () => {
+  it('same kind + key + input returns the prior run without re-executing', async () => {
+    const { runner, clients } = harness({ registry: qaRegistry() });
+    const first = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:alice', {
+      idempotencyKey: 'k1',
+    });
+    expect(first.status).toBe('done');
+    expect(clients.calls).toHaveLength(1);
+
+    const again = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:alice', {
+      idempotencyKey: 'k1',
+    });
+    expect(again.runId).toBe(first.runId);
+    expect(again).toMatchObject({ status: 'done', output: { released: true } });
+    expect(clients.calls).toHaveLength(1); // not re-executed
+
+    // same key, different input → a fresh run (same kind + input + key or nothing)
+    const different = await runner.dispatch('qa://release', { orderId: 'o-2' }, 'user:alice', {
+      idempotencyKey: 'k1',
+    });
+    expect(different.runId).not.toBe(first.runId);
+    expect(clients.calls).toHaveLength(2);
+  });
+
+  it('a waiting prior run comes back as the same parked ask', async () => {
+    const { runner } = harness({ registry: qaRegistry() });
+    const first = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice', {
+      idempotencyKey: 'k2',
+    });
+    if (first.status !== 'waiting') throw new Error('expected waiting');
+    const again = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice', {
+      idempotencyKey: 'k2',
+    });
+    expect(again.status).toBe('waiting');
+    if (again.status !== 'waiting') throw new Error('unreachable');
+    expect(again.runId).toBe(first.runId);
+    expect(again.ask.askId).toBe(first.ask.askId);
+  });
+});
+
+// ---------- cancel ----------
+
+describe('cancel', () => {
+  it('the run principal cancels a waiting run; a stranger without scopes cannot', async () => {
+    const { runner, store } = harness({ registry: qaRegistry() });
+    const parked = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    if (parked.status !== 'waiting') throw new Error('expected waiting');
+
+    await expect(runner.cancel(parked.runId, 'user:bob')).rejects.toMatchObject({
+      code: 'scope_denied',
+    });
+    await runner.cancel(parked.runId, 'user:alice');
+    expect(store.summaries.get(parked.runId)?.status).toBe('cancelled');
+    expect(eventTypes(store, parked.runId)[eventTypes(store, parked.runId).length - 1]).toBe(
+      'run.finished',
+    );
+    await expect(runner.cancel('nope', 'user:alice')).rejects.toMatchObject({
+      code: 'run_not_found',
+    });
+  });
+
+  it('a user holding the kind scopes may cancel someone else run', async () => {
+    const { runner, store } = harness({
+      registry: qaRegistry(),
+      users: { alice: ['qa'], boss: ['qa'] },
+    });
+    const parked = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    if (parked.status !== 'waiting') throw new Error('expected waiting');
+    await runner.cancel(parked.runId, 'user:boss');
+    expect(store.summaries.get(parked.runId)?.status).toBe('cancelled');
+  });
+});
+
+// ---------- list ----------
+
+describe('list', () => {
+  it('shrinks with scopes: visible = callable, always', async () => {
+    const publicTool = defineTool({
+      name: 'ping',
+      description: 'Anyone may ping.',
+      scope: 'public',
+      clients: [],
+      input: z.object({}),
+      async run() {
+        return 'pong';
+      },
+    });
+    const registry = qaRegistry();
+    // a kind whose requirement is empty — anyone can dispatch it
+    registry.register({
+      type: 'route',
+      uri: 'qa://ping',
+      scope: [],
+      description: publicTool.description,
+      tool: publicTool,
+    });
+    const { runner } = harness({ registry });
+
+    const alice = await runner.list('user:alice');
+    expect(alice.map((k) => k.uri).sort()).toEqual([
+      'qa://approval',
+      'qa://order-lookup',
+      'qa://ping',
+      'qa://recommend',
+      'qa://release',
+    ]);
+
+    const bob = await runner.list('user:bob');
+    expect(bob.map((k) => k.uri)).toEqual(['qa://ping']);
+
+    const system = await runner.list('system:cron');
+    expect(system.map((k) => k.uri)).toEqual(['qa://ping']);
+  });
+});

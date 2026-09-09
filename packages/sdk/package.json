@@ -1,0 +1,22 @@
+{
+  "name": "@ace-ai/sdk",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "croner": "^10.0.1",
+    "esbuild": "^0.28.2",
+    "yaml": "^2.9.0",
+    "zod": "^4.5.2"
+  },
+  "devDependencies": {
+    "@types/json-schema": "^7.0.15"
+  }
+}

@@ -1,0 +1,7 @@
+name: default
+description: The release-signoff demo org — one qa workspace, a release policy, a signoff tool, and its workflow.
+users:
+  - id: alice
+    scopes: [qa, admin]
+  - id: bob
+    scopes: []

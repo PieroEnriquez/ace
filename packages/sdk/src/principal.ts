@@ -1,0 +1,52 @@
+/**
+ * Callers are names (SPEC §9). Two shapes exist in v1: `user:<id>` and
+ * `system:<name>`. The `grant:` prefix is reserved for a future delegation
+ * feature and rejected outright — reserving it now means nothing can squat
+ * on the name in the meantime.
+ *
+ * The embedding app supplies the name (it did the login); this module only
+ * guarantees the shape. What a name may DO is always a live lookup, never a
+ * property of the string.
+ */
+
+import { EngineError } from './errors.js';
+
+const LEAF = /^[a-z0-9-]{1,64}$/;
+
+export type Principal =
+  | { kind: 'user'; id: string }
+  | { kind: 'system'; name: string };
+
+/** The system principals the engine itself uses (SPEC §9). */
+export const SYSTEM_SYNC = 'system:sync';
+export const SYSTEM_CRON = 'system:cron';
+
+export function parsePrincipal(raw: string): Principal {
+  const sep = raw.indexOf(':');
+  const prefix = sep === -1 ? '' : raw.slice(0, sep);
+  const leaf = sep === -1 ? '' : raw.slice(sep + 1);
+
+  if (prefix === 'grant') {
+    throw new EngineError(
+      'invalid_principal',
+      `'grant:' principals are reserved and not part of v1: ${raw}`,
+      'Use a user: or system: principal; delegation composites are a future feature.',
+    );
+  }
+  if ((prefix !== 'user' && prefix !== 'system') || !LEAF.test(leaf)) {
+    throw new EngineError(
+      'invalid_principal',
+      `not a valid principal name: ${JSON.stringify(raw)}`,
+      'Pass user:<id> or system:<name>, where the leaf matches [a-z0-9-]{1,64}.',
+    );
+  }
+  return prefix === 'user' ? { kind: 'user', id: leaf } : { kind: 'system', name: leaf };
+}
+
+export function formatPrincipal(p: Principal): string {
+  return p.kind === 'user' ? `user:${p.id}` : `system:${p.name}`;
+}
+
+export function isUser(p: Principal): p is { kind: 'user'; id: string } {
+  return p.kind === 'user';
+}
