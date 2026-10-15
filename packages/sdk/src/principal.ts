@@ -1,8 +1,11 @@
 /**
- * Callers are names (SPEC §9). Two shapes exist in v1: `user:<id>` and
- * `system:<name>`. The `grant:` prefix is reserved for a future delegation
- * feature and rejected outright — reserving it now means nothing can squat
- * on the name in the meantime.
+ * Callers are names. Two shapes exist in v1: `user:<id>` and
+ * `system:<name>`. The `grant:` prefix is reserved for a future composite
+ * (a person's authority narrowed to a subset) and rejected outright —
+ * reserving it now means nothing can squat on the name in the meantime.
+ * Answering a human-only ask for someone is NOT that: it is a delegation
+ * file in the workspace (runtime/delegation-file.ts), and the answer still
+ * wears the person's own name.
  *
  * The embedding app supplies the name (it did the login); this module only
  * guarantees the shape. What a name may DO is always a live lookup, never a
@@ -17,7 +20,7 @@ export type Principal =
   | { kind: 'user'; id: string }
   | { kind: 'system'; name: string };
 
-/** The system principals the engine itself uses (SPEC §9). */
+/** The system principals the engine itself uses. */
 export const SYSTEM_SYNC = 'system:sync';
 export const SYSTEM_CRON = 'system:cron';
 

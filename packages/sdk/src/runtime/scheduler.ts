@@ -1,5 +1,5 @@
 /**
- * Schedules (SPEC §12). A schedule exists exactly while a settled workflow
+ * Schedules. A schedule exists exactly while a settled workflow
  * carries `trigger.cron`: after every reload the engine calls `reconcile()`,
  * which diffs the registry's cron-carrying workflow kinds against the armed
  * croner timers — new → armed, gone → disarmed.
@@ -12,7 +12,7 @@
  *
  * Scheduled runs dispatch as `system:cron` with the workflow's declared
  * scope list as fixed scopes — authority the lint verified the settler
- * actually held when the schedule was created (D28-①).
+ * actually held when the schedule was created.
  */
 
 import { Cron } from 'croner';
@@ -38,6 +38,8 @@ export class Scheduler {
   private readonly runner: Runner;
   private readonly registry: KindRegistry;
   private readonly schedules = new Map<string, ArmedSchedule>();
+  /** Fires in progress, so stop() can wait for the run store to go quiet. */
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(runner: Runner, registry: KindRegistry) {
     this.runner = runner;
@@ -75,9 +77,10 @@ export class Scheduler {
     }
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     for (const entry of this.schedules.values()) entry.timer.stop();
     this.schedules.clear();
+    await Promise.allSettled([...this.inflight]);
   }
 
   private arm(uri: string, cron: string, scopeKey: string, scopes: ScopeSet): void {
@@ -89,7 +92,8 @@ export class Scheduler {
       // protect: a slow run never overlaps itself; unref: an idle timer
       // never keeps the process alive.
       timer: new Cron(cron, { protect: true, unref: true }, () => {
-        void this.fire(uri, scopes, entry);
+        const run = this.fire(uri, scopes, entry).finally(() => this.inflight.delete(run));
+        this.inflight.add(run);
       }),
     };
     this.schedules.set(uri, entry);

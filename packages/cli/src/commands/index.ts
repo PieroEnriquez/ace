@@ -1,4 +1,4 @@
-// The `ace` dispatcher (SPEC §17): parse argv, route to one command file, return the exit code.
+// The `ace` dispatcher: parse argv, route to one command file, return the exit code.
 
 import {
   ContentRepo,
@@ -12,12 +12,15 @@ import {
 } from '@ace-ai/sdk';
 import { buildContext, resolveRepoPath, type CliContext } from '../context.js';
 import { cmdCancel } from './cancel.js';
+import { cmdCheck } from './check.js';
 import { cmdDiff } from './diff.js';
 import { cmdDispatch } from './dispatch.js';
 import { cmdEdit } from './edit.js';
+import { cmdInbox } from './inbox.js';
 import { cmdInit } from './init.js';
 import { cmdList } from './list.js';
 import { cmdMcp } from './mcp.js';
+import { cmdModels } from './models.js';
 import { cmdRead } from './read.js';
 import { cmdResume } from './resume.js';
 import { cmdRpc } from './rpc.js';
@@ -37,7 +40,7 @@ const consoleIo: Io = {
   err: (line) => console.error(line),
 };
 
-export const HELP = `ace — the ace reference CLI (SPEC §17)
+export const HELP = `ace — the ace reference CLI
 
 usage: ace [--as <user>] <command> [args]
 
@@ -47,18 +50,23 @@ usage: ace [--as <user>] <command> [args]
   edit <path>                     open $EDITOR on the draft copy
   diff                            show the draft
   settle -m <msg> [ws..]          settle the draft
+  check                           lint HEAD: every kind that failed to load, and why
+  models [refresh]                each workspace's model classes and what they resolve to;
+                                  refresh pulls the providers' lists and names what moved
   list                            kinds the current user can dispatch
   search <query>                  grep over what the current user can read
   sync [workspace]                run connector sync now (all workspaces if omitted)
   dispatch <uri> [-i '{json}']    run a kind; prints run id and status
   runs [show <id>]                list runs / print a run's event log
   resume <askId> [-i '{json}']    answer a waiting ask
+  inbox                           asks waiting on the current user, soonest-expiring first
   cancel <runId>                  cancel a run
   rpc [--port <n>]                the engine's commands over HTTP (bearer = demo user id)
   mcp                             the engine's commands over MCP stdio, acting as the current user
 
 The repo is the current directory, or ACE_REPO when set. --as picks a demo
-user from the repo's user list (default: the first user).`;
+user from the repo's user list (default: the first user; for init, the first
+unrevoked user holding a scope).`;
 
 export function invalidInput(message: string, hint: string): EngineError {
   return new EngineError('invalid_input', message, hint);
@@ -86,7 +94,7 @@ export function takeValue(
   return value === undefined ? { rest } : { rest, value };
 }
 
-// `--as <id>`, accepted anywhere in the vector (SPEC §17).
+// `--as <id>`, accepted anywhere in the vector.
 export function extractAs(argv: readonly string[]): { rest: string[]; as?: string } {
   const { rest, value } = takeValue(argv, '--as');
   return value === undefined ? { rest } : { rest, as: value };
@@ -206,6 +214,10 @@ export async function run(argv: readonly string[], io: Io = consoleIo): Promise<
         return await cmdDiff(as, io);
       case 'settle':
         return await cmdSettle(args, as, io);
+      case 'check':
+        return await cmdCheck(as, io);
+      case 'models':
+        return await cmdModels(args, as, io);
       case 'list':
         return await cmdList(as, io);
       case 'search':
@@ -218,6 +230,8 @@ export async function run(argv: readonly string[], io: Io = consoleIo): Promise<
         return await cmdRuns(args, as, io);
       case 'resume':
         return await cmdResume(args, as, io);
+      case 'inbox':
+        return await cmdInbox(as, io);
       case 'cancel':
         return await cmdCancel(args, as, io);
       case 'rpc':

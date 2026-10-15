@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import type { ScopeSet } from '../src/index.js';
+import { seedCatalog, type ScopeSet } from '../src/index.js';
 import type {
   ClientRow,
   ClientsHost,
@@ -14,6 +14,7 @@ import type {
   RunFilter,
   RunSummary,
 } from '../src/hosts.js';
+import type { Delegation } from '../src/runtime/delegation-file.js';
 import { KindRegistry, type Kind } from '../src/runtime/registry.js';
 import { Runner, type RunnerDeps } from '../src/runtime/runner.js';
 import { defineTool, type ToolDefinition } from '../src/runtime/tool-runtime.js';
@@ -130,6 +131,7 @@ function harness(opts: HarnessOpts) {
     },
     resolveScopes: async (principal: string) => new Set(users[principal.split(':')[1]!] ?? []),
     readFile: opts.readFile ?? (async () => null),
+    loadCatalog: async () => seedCatalog(),
     askDefaultExpiryMs: 60_000,
   };
   if (opts.now !== undefined) deps.now = opts.now;
@@ -209,6 +211,7 @@ inputs:
 steps:
   recommend:
     agent:
+      model: { pinned: 'anthropic:claude-sonnet-5-5', reason: fixture }
       prompt: Recommend a release amount for order \${{ inputs.orderId }}.
       tools: [qa://order-lookup]
       output:
@@ -301,6 +304,26 @@ describe('dispatch pre-run failures', () => {
     const result = await runner.dispatch('qa://release', { orderId: 'o-1' }, 'user:alice');
     expect(result).toMatchObject({ status: 'failed', error: { code: 'scope_denied' } });
   });
+
+  it('workflow input is checked against the declared inputs before any event is written', async () => {
+    const { runner, store } = harness({ registry: qaRegistry() });
+    const missing = await runner.dispatch('qa://approval', {}, 'user:alice');
+    expect(missing).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+    if (missing.status !== 'failed') throw new Error('unreachable');
+    expect(missing.error.message).toContain('$.orderId: required');
+    expect(missing.error.hint).toContain('inputs:');
+
+    const mistyped = await runner.dispatch('qa://approval', { orderId: 7 }, 'user:alice');
+    expect(mistyped).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+    const scalar = await runner.dispatch('qa://approval', 'o-1', 'user:alice');
+    expect(scalar).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+    expect(store.events.size).toBe(0);
+    expect(store.summaries.size).toBe(0);
+
+    // undeclared keys pass through: the validator knows no additionalProperties
+    const extra = await runner.dispatch('qa://approval', { orderId: 'o-1', note: 'x' }, 'user:alice');
+    expect(extra.status).toBe('waiting');
+  });
 });
 
 // ---------- routes ----------
@@ -389,6 +412,10 @@ describe('workflow asks', () => {
     // a system principal on a humanOnly ask is refused
     await expect(first.runner.resume(parked.ask.askId, { decision: 'approve' }, 'system:cron'))
       .rejects.toMatchObject({ code: 'human_resume_only' });
+    // so is a machine surface wearing the right user's name
+    await expect(
+      first.runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:alice', { via: 'machine' }),
+    ).rejects.toMatchObject({ code: 'human_resume_only' });
     // an invalid answer is refused and does NOT consume
     await expect(first.runner.resume(parked.ask.askId, { decision: 'maybe' }, 'user:alice'))
       .rejects.toMatchObject({ code: 'invalid_input' });
@@ -415,6 +442,54 @@ describe('workflow asks', () => {
       .rejects.toMatchObject({ code: 'already_answered' });
   });
 
+  it('a delegation lets a machine wearing the grantor answer: that step, until that date, never a system principal', async () => {
+    const registry = qaRegistry();
+    const delegation: Delegation = {
+      path: 'qa/delegations/alice.yaml',
+      from: 'alice',
+      untilMs: 30_000,
+      asks: [{ kind: 'qa://approval', step: 'approve' }],
+    };
+    registry.replaceAll(registry.all(), [delegation]);
+    let t = 0;
+    const { runner, store } = harness({ registry, now: () => t });
+
+    const parked = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    if (parked.status !== 'waiting') throw new Error('expected waiting');
+    expect((await runner.asks('user:alice'))[0]).toMatchObject({ askId: parked.ask.askId, delegated: true });
+
+    // The delegation lifts the SURFACE check only: a system principal is
+    // still not a human, and a machine wearing a user without one is refused.
+    await expect(runner.resume(parked.ask.askId, { decision: 'approve' }, 'system:cron'))
+      .rejects.toMatchObject({ code: 'human_resume_only' });
+    await expect(
+      runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:bob', { via: 'machine' }),
+    ).rejects.toMatchObject({ code: 'human_resume_only' });
+
+    const done = await runner.resume(parked.ask.askId, { decision: 'approve' }, 'user:alice', { via: 'machine' });
+    expect(done.status).toBe('done');
+    const answered = store.events.get(parked.runId)!.find((e) => e.type === 'ask.answered')!;
+    expect(answered.data).toMatchObject({
+      principal: 'user:alice',
+      via: 'machine',
+      delegation: 'qa/delegations/alice.yaml',
+    });
+
+    // Past `until`, the same file grants nothing; the inbox says so.
+    t = 30_000;
+    const later = await runner.dispatch('qa://approval', { orderId: 'o-2' }, 'user:alice');
+    if (later.status !== 'waiting') throw new Error('expected waiting');
+    expect((await runner.asks('user:alice'))[0]).toMatchObject({ askId: later.ask.askId, delegated: false });
+    await expect(
+      runner.resume(later.ask.askId, { decision: 'approve' }, 'user:alice', { via: 'machine' }),
+    ).rejects.toMatchObject({ code: 'human_resume_only' });
+    const human = await runner.resume(later.ask.askId, { decision: 'approve' }, 'user:alice');
+    expect(human.status).toBe('done');
+    expect(store.events.get(later.runId)!.find((e) => e.type === 'ask.answered')!.data).toMatchObject({
+      via: 'human',
+    });
+  });
+
   it('an expired ask fails the run closed, via the injected clock', async () => {
     let t = 0;
     const { runner, store } = harness({ registry: qaRegistry(), now: () => t });
@@ -430,6 +505,38 @@ describe('workflow asks', () => {
     expect(types).toContain('ask.expired');
     expect(types).toContain('step.failed');
     expect(store.summaries.get(parked.runId)?.status).toBe('expired');
+  });
+
+  it('the inbox: live asks the caller holds the answerScope for, soonest-expiring first', async () => {
+    const registry = qaRegistry();
+    registry.register(
+      workflowKind(
+        'qa://quick',
+        'quick',
+        APPROVAL_YAML.replace('name: approval', 'name: quick').replace(
+          'humanOnly: true',
+          'humanOnly: true\n      expiresAfter: 30s',
+        ),
+      ),
+    );
+    let t = 0;
+    const { runner } = harness({ registry, now: () => t });
+    const slow = await runner.dispatch('qa://approval', { orderId: 'o-1' }, 'user:alice');
+    const quick = await runner.dispatch('qa://quick', { orderId: 'o-2' }, 'user:alice');
+    if (slow.status !== 'waiting' || quick.status !== 'waiting') throw new Error('expected waiting');
+
+    // parked second, listed first: it expires sooner
+    expect((await runner.asks('user:alice')).map((a) => a.askId)).toEqual([
+      quick.ask.askId,
+      slow.ask.askId,
+    ]);
+    expect(await runner.asks('user:bob')).toEqual([]);
+    expect(await runner.asks('system:cron')).toEqual([]); // scopes filter the inbox, not humanOnly
+
+    t = 30_000; // quick is due; nothing has swept it yet, and the inbox still drops it
+    expect((await runner.asks('user:alice')).map((a) => a.askId)).toEqual([slow.ask.askId]);
+    await runner.resume(slow.ask.askId, { decision: 'approve' }, 'user:alice');
+    expect(await runner.asks('user:alice')).toEqual([]);
   });
 
   it('expireSweep expires every due ask and counts them', async () => {

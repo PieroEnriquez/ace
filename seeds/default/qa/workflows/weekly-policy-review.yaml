@@ -1,0 +1,15 @@
+name: weekly-policy-review
+description: Every Monday morning, ask the QA team to confirm the release policy still holds.
+scope: [qa]
+trigger:
+  cron: "0 9 * * 1"
+steps:
+  review:
+    # approve = the policy still holds; reject = it needs revision.
+    ask:
+      humanOnly: true
+      schema:
+        type: object
+        properties:
+          decision: { enum: [approve, reject] }
+        required: [decision]

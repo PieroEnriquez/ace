@@ -1,5 +1,5 @@
 /**
- * A runnable conformance check for RunStore implementations (SPEC §15).
+ * A runnable conformance check for RunStore implementations.
  * Host authors point this at their store instead of reverse-engineering the
  * contract from the reference implementation:
  *

@@ -1,5 +1,5 @@
 /**
- * Demo wiring for the end-to-end proof (SPEC §18): makeDemo(tmp) builds
+ * Demo wiring for the end-to-end proof: makeDemo(tmp) builds
  * exactly what the reference CLI wires — FileIdentityHost over the seed's
  * users, the fake CI row, the offline ScriptedModel, FileRunStore,
  * the demo test-reports connector — around a real Engine on a real git repo.
@@ -13,11 +13,12 @@
  * `dist/index.js` files their exports maps publish): the repo root carries
  * no node_modules links for the workspace packages, so bare names do not
  * resolve from tests/. `pnpm ci` builds before it tests, so dist is fresh.
+ * The MCP client is a root devDependency, so it resolves by name.
  */
 
 import { execFile } from 'node:child_process';
-import { mkdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -35,13 +36,16 @@ import {
   releaseDemoScript,
   testReportsConnector,
 } from '../../packages/cli/dist/demo.js';
+import { createMcpServer } from '../../packages/cli/dist/mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 const exec = promisify(execFile);
 
 export const ALICE = 'user:alice';
 export const BOB = 'user:bob';
 
-/** The default seed, resolved relative to the repo root (SPEC §14, §17). */
+/** The default seed (what `ace init` applies), resolved relative to the repo root. */
 export const seedDir = fileURLToPath(new URL('../../seeds/default', import.meta.url));
 
 /**
@@ -90,7 +94,7 @@ export interface Demo {
  *  release-signoff dispatch plays the same two releaseDemoScript() turns
  *  (read the policy, answer recommendation+summary); the demo storyboard
  *  dispatches the workflow several times, so the script is that beat repeated. */
-const SCRIPTED_DISPATCHES = 8;
+const SCRIPTED_DISPATCHES = 10;
 
 export async function makeDemo(tmp: string): Promise<Demo> {
   const repoDir = join(tmp, 'repo');
@@ -127,6 +131,62 @@ export async function makeDemo(tmp: string): Promise<Demo> {
 export async function lastCommitMessage(repoDir: string): Promise<string> {
   const { stdout } = await exec('git', ['-C', repoDir, 'log', '-1', '--format=%B']);
   return stdout;
+}
+
+export async function headSha(repoDir: string): Promise<string> {
+  const { stdout } = await exec('git', ['-C', repoDir, 'rev-parse', 'HEAD']);
+  return stdout.trim();
+}
+
+/**
+ * One file committed straight into the repo with porcelain git, around
+ * settle — what a teammate with push rights can do. The engine commits
+ * through a throwaway index, so the checkout's own index is empty: it is
+ * loaded from HEAD first, or the commit would drop every other file.
+ */
+export async function commitAroundTheGate(
+  repoDir: string,
+  rel: string,
+  content: string,
+  message: string,
+): Promise<void> {
+  const abs = join(repoDir, rel);
+  await mkdir(dirname(abs), { recursive: true });
+  await writeFile(abs, content);
+  await exec('git', ['-C', repoDir, 'read-tree', 'HEAD']);
+  await exec('git', ['-C', repoDir, 'add', '--', rel]);
+  await exec('git', [
+    '-C',
+    repoDir,
+    '-c',
+    'user.name=teammate',
+    '-c',
+    'user.email=teammate@localhost',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-m',
+    message,
+  ]);
+}
+
+/**
+ * An MCP agent connected to the engine as one principal over an in-memory
+ * pair — `ace mcp` over stdio, minus the process. Every call it makes acts
+ * as that principal, and the surface declares itself a machine.
+ */
+export async function connectAgent(engine: Engine, principal: string): Promise<Client> {
+  const client = new Client({ name: 'demo-agent', version: '0.0.0' });
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  await createMcpServer(engine, principal).connect(serverSide);
+  await client.connect(clientSide);
+  return client;
+}
+
+/** The JSON body of a tool result — the engine's answer or its refusal. */
+export function toolJson(result: { content?: unknown }): unknown {
+  const blocks = result.content as { type: string; text: string }[];
+  return JSON.parse(blocks[0]!.text);
 }
 
 export function sleep(ms: number): Promise<void> {

@@ -1,12 +1,12 @@
 /**
- * Demo identity from a JSON user list (SPEC §15, §17). The file is the
- * single source of truth and is re-read ON EVERY LOOKUP — §9 says scopes and
+ * Demo identity from a JSON user list. The file is the
+ * single source of truth and is re-read ON EVERY LOOKUP — scopes and
  * revocation are checked uncached on every action, and the reference host
  * honors that literally: edit the file, and the very next action sees it.
  *
  * Failure never grants: an unreadable file, garbage JSON, or an unknown id
- * all resolve to the empty scope set (§9 — "there is no error path that
- * grants anything").
+ * all resolve to the empty scope set — there is no error path that
+ * grants anything.
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';

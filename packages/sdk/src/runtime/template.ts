@@ -1,5 +1,5 @@
 /**
- * The `${{ }}` template resolver (SPEC §8). Plain substitution only:
+ * The `${{ }}` template resolver. Plain substitution only:
  * `inputs.*`, `steps.<name>.output.*`, `steps.<name>.answer.*`. No
  * operators, no conditionals, no functions — a ref is a dotted path or it
  * is nothing.

@@ -1,5 +1,5 @@
 /**
- * Clients as plain functions (SPEC §15): the embedding app hands over a
+ * Clients as plain functions: the embedding app hands over a
  * table of rows and methods, and the host does nothing but route — unlisted
  * is nonexistent, never reflection. Credentials, HTTP, retries all live
  * inside the row functions the app wrote; the engine sees only names.

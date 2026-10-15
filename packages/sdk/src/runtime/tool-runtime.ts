@@ -1,5 +1,5 @@
 /**
- * The module tool authors import as 'ace/tool' (SPEC §7).
+ * The module tool authors import as 'ace/tool'.
  *
  * Deliberately import-free: compileTool bundles this file INSIDE the import
  * wall, where nothing but 'zod' and this module resolves, so it may not drag
@@ -42,7 +42,7 @@ export function defineTool(def: ToolDefinition): ToolDefinition {
   const bad = (why: string): ToolShapeError =>
     new ToolShapeError(
       `defineTool: ${why}`,
-      'Match SPEC §7: name/description/scope strings, clients string[], a zod input schema, an async run.',
+      'A tool is name/description/scope strings, clients string[], a zod input schema, an async run.',
     );
 
   if (typeof def !== 'object' || def === null) throw bad('the argument must be an object');

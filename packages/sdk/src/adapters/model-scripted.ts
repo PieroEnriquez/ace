@@ -1,5 +1,5 @@
 /**
- * The scripted model (SPEC §15, §18): a ModelProvider that plays a fixed
+ * The scripted model: a ModelProvider that plays a fixed
  * list of turns in order. It is what makes the 3-minute demo — and every
  * agent-step test — run deterministically, offline, without an API key.
  */

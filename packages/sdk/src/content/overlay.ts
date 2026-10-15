@@ -1,11 +1,11 @@
 /**
- * Draft-over-shared reads (SPEC §4). What a principal sees is three layers,
+ * Draft-over-shared reads. What a principal sees is three layers,
  * first hit wins:
  *
  *   1. their draft — an edit wins, a tombstone hides;
  *   2. the shared version at main's head;
  *   3. the generated mirror at `<repo>/.generated/<rel>` — synced
- *      `extracted/` bytes, readable but never draftable (SPEC §13).
+ *      `extracted/` bytes, readable but never draftable — sync owns them.
  *
  * NO permission logic lives here. The engine gates every read by workspace
  * scope ABOVE this layer; the overlay only answers "what would this

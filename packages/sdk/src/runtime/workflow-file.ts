@@ -1,7 +1,7 @@
 /**
- * Workflow YAML files (SPEC §8). `parseWorkflowFile` validates the whole
+ * Workflow YAML files. `parseWorkflowFile` validates the whole
  * shape and returns steps in a valid topological order; `lintWorkflowFile`
- * adds the settle-time authority rules (D28-① and D28-④). Every problem is
+ * adds the settle-time authority rules. Every problem is
  * collected — no rule short-circuits.
  */
 
@@ -10,6 +10,14 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import type { LintError } from '../errors.js';
 import type { ScopeSet } from '../scopes.js';
+import { EFFORT_LEVELS, type EffortLevel } from '../providers.js';
+import type { Catalog } from '../models/catalog.js';
+import {
+  parseModelSelector,
+  resolveClass,
+  type ModelSelector,
+  type ModelsBlock,
+} from '../models/classes.js';
 import { findRefs, refIsValid } from './template.js';
 
 export type WorkflowStep =
@@ -17,6 +25,9 @@ export type WorkflowStep =
   | {
       name: string;
       kind: 'agent';
+      model: ModelSelector;
+      /** Authors may ask up to xhigh; `max` arrives only through a class's require. */
+      effort?: Exclude<EffortLevel, 'max'>;
       prompt: string;
       tools: string[];
       output: { type: 'json_schema'; schema: object };
@@ -46,6 +57,10 @@ export interface WorkflowLintCtx {
   settlerScopes: ScopeSet;
   /** URIs known to be WORKFLOW kinds (existing + staged) — for agent_tools_not_route. */
   workflowUris: ReadonlySet<string>;
+  /** The owning workspace's post-state model policy, if it declares one. */
+  models: ModelsBlock | undefined;
+  /** The catalog on the host, for model_unknown and model_unresolvable. */
+  catalog: Catalog;
 }
 
 const EXPIRES_AFTER = /^\d+(ms|s|m|h)$/;
@@ -70,6 +85,8 @@ const routeStepSchema = z.strictObject({
 
 const agentStepSchema = z.strictObject({
   agent: z.strictObject({
+    model: z.unknown(),
+    effort: z.enum(EFFORT_LEVELS.filter((l) => l !== 'max') as [string, ...string[]]).optional(),
     prompt: z.string(),
     tools: z.array(z.string()).optional(),
     output: z.strictObject({ type: z.literal('json_schema'), schema: jsonObject }),
@@ -95,7 +112,7 @@ function zodErrors(rel: string, at: string, error: z.ZodError): LintError[] {
   return error.issues.map((issue) => {
     const where = [at, ...issue.path.map(String)].filter((s) => s !== '').join('.');
     return invalid(rel, `${where !== '' ? `${where}: ` : ''}${issue.message}`,
-      'Match the workflow shape in SPEC §8.');
+      'Match the workflow file shape: name, description, scope, optional trigger/inputs, steps.');
   });
 }
 
@@ -128,7 +145,7 @@ function parseStep(
 ): WorkflowStep | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     errors.push(invalid(rel, `step ${name} must be a mapping`,
-      'Write the step as route:/agent:/ask: with its fields (SPEC §8).'));
+      'Write the step as route:/agent:/ask: with its fields.'));
     return null;
   }
   const kinds = (['route', 'agent', 'ask'] as const).filter((k) => k in raw);
@@ -136,7 +153,7 @@ function parseStep(
     errors.push(invalid(
       rel,
       `step ${name} must have exactly one of route/agent/ask; found ${kinds.length === 0 ? 'none' : kinds.join(' + ')}`,
-      'Give each step exactly one step type key (SPEC §8).',
+      'Give each step exactly one step type key: route, agent, or ask.',
     ));
     return null;
   }
@@ -163,14 +180,34 @@ function parseStep(
       errors.push(...zodErrors(rel, `steps.${name}`, parsed.error));
       return null;
     }
-    return {
+    if (parsed.data.agent.model === undefined) {
+      errors.push(invalid(rel, `step ${name}: agent.model is required`,
+        'Name a class, model: { class: <name> }, or pin with a reason, model: { pinned: <provider:id>, reason: <why> }.'));
+      return null;
+    }
+    const { selector, problem } = parseModelSelector(parsed.data.agent.model);
+    if (selector === null) {
+      errors.push({
+        code: typeof parsed.data.agent.model === 'string' ? 'model_literal' : 'workflow_invalid',
+        path: rel,
+        message: `step ${name}: ${problem}`,
+        hint: 'A class resolves against the workspace contract; a pin names an approved model and says why.',
+      });
+      return null;
+    }
+    const step: WorkflowStep = {
       name,
       kind: 'agent',
+      model: selector,
       prompt: parsed.data.agent.prompt,
       tools: parsed.data.agent.tools ?? [],
       output: { type: 'json_schema', schema: parsed.data.agent.output.schema },
       depends: parsed.data.depends ?? [],
     };
+    if (parsed.data.agent.effort !== undefined) {
+      step.effort = parsed.data.agent.effort as Exclude<EffortLevel, 'max'>;
+    }
+    return step;
   }
 
   const parsed = askStepSchema.safeParse(raw);
@@ -317,11 +354,55 @@ export function parseWorkflowFile(
   return { workflow, errors };
 }
 
-/** Settle-time authority rules: D28-① (the settler must HOLD every declared
- *  scope, cron or not) and D28-④ (agent tools are routes/tools, never
- *  workflows). */
+/** Settle-time authority rules: the settler must HOLD every declared
+ *  scope, cron or not; agent tools are routes/tools, never workflows; and
+ *  an agent step's model is a class its workspace declares and can resolve
+ *  today, or a pin to a model the workspace approved and the catalog knows. */
 export function lintWorkflowFile(rel: string, wf: WorkflowFile, ctx: WorkflowLintCtx): LintError[] {
   const errors: LintError[] = [];
+
+  for (const step of wf.steps) {
+    if (step.kind !== 'agent') continue;
+    const selector = step.model;
+    if ('pinned' in selector) {
+      if (!(ctx.models?.approved ?? []).includes(selector.pinned)) {
+        errors.push({
+          code: 'model_exceeds_workspace',
+          path: rel,
+          message: `agent step ${step.name} pins ${selector.pinned}, which the workspace never approved (approved: ${(ctx.models?.approved ?? []).join(', ') || 'none'})`,
+          hint: 'Pin an id from models.approved in WORKSPACE.md, or have an admin approve this one.',
+        });
+      } else if (!ctx.catalog.entries.some((e) => e.id === selector.pinned)) {
+        errors.push({
+          code: 'model_unknown',
+          path: rel,
+          message: `agent step ${step.name} pins ${selector.pinned}, which the catalog (${ctx.catalog.at}) does not list`,
+          hint: 'Run `ace models refresh` so the catalog learns it, or pin a listed model.',
+        });
+      }
+      continue;
+    }
+    const cls = ctx.models?.classes[selector.class];
+    if (cls === undefined) {
+      errors.push({
+        code: 'model_class_unknown',
+        path: rel,
+        message: `agent step ${step.name} names model class ${JSON.stringify(selector.class)}, which the workspace does not declare (declared: ${Object.keys(ctx.models?.classes ?? {}).join(', ') || 'none'})`,
+        hint: 'Declare the class under models.classes in WORKSPACE.md, or name a declared one.',
+      });
+      continue;
+    }
+    try {
+      resolveClass(ctx.models!, selector.class, ctx.catalog);
+    } catch (e) {
+      errors.push({
+        code: 'model_unresolvable',
+        path: rel,
+        message: `agent step ${step.name}: ${e instanceof Error ? e.message : String(e)}`,
+        hint: 'Approve a model the class accepts, loosen its require, or refresh the catalog.',
+      });
+    }
+  }
 
   const missing = wf.scope.filter((s) => !ctx.settlerScopes.has(s));
   if (missing.length > 0) {
@@ -329,7 +410,7 @@ export function lintWorkflowFile(rel: string, wf: WorkflowFile, ctx: WorkflowLin
       code: 'workflow_scope_not_held',
       path: rel,
       message: `${rel} declares scopes the settler does not hold: ${missing.join(', ')}`,
-      hint: 'Narrow the scope: list or get those scopes granted (D28-①).',
+      hint: 'Narrow the scope: list or get those scopes granted.',
     });
   }
 
@@ -341,7 +422,7 @@ export function lintWorkflowFile(rel: string, wf: WorkflowFile, ctx: WorkflowLin
           code: 'agent_tools_not_route',
           path: rel,
           message: `agent step ${step.name} lists workflow ${uri} in tools:`,
-          hint: 'List routes/tools only — an agent may never dispatch a workflow (D28-④).',
+          hint: 'List routes/tools only — an agent may never dispatch a workflow.',
         });
       }
     }

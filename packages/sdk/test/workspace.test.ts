@@ -22,7 +22,7 @@ const VALID = md(
   ].join('\n'),
 );
 
-describe('parseWorkspaceMd (SPEC §3)', () => {
+describe('parseWorkspaceMd', () => {
   it('parses a valid full frontmatter into a contract with no errors', () => {
     const { contract, errors } = parseWorkspaceMd('qa/WORKSPACE.md', VALID);
     expect(errors).toEqual([]);
@@ -36,6 +36,53 @@ describe('parseWorkspaceMd (SPEC §3)', () => {
         { source: 'reports', targets: ['tickets:open'], include: ['release'], exclude: [] },
       ],
     });
+  });
+
+  it('a models: block becomes part of the contract; a malformed one is invalid_frontmatter, every problem named', () => {
+    const good = md(
+      [
+        'name: qa',
+        'description: d',
+        'admin: admin',
+        'models:',
+        '  approved: [anthropic:claude-sonnet-5-5]',
+        '  classes:',
+        '    execution: { require: { tools: true, context: ">=200k" }, prefer: [capability, cost], binding: follow-line }',
+      ].join('\n'),
+    );
+    const { contract, errors } = parseWorkspaceMd('qa/WORKSPACE.md', good);
+    expect(errors).toEqual([]);
+    expect(contract?.models).toEqual({
+      approved: ['anthropic:claude-sonnet-5-5'],
+      classes: {
+        execution: {
+          require: { tools: true, context: 200_000 },
+          prefer: ['capability', 'cost'],
+          binding: 'follow-line',
+        },
+      },
+    });
+
+    const bad = md(
+      [
+        'name: qa',
+        'description: d',
+        'admin: admin',
+        'models:',
+        '  approved: [claude-sonnet-5-5, anthropic:claude-opus-5-5, anthropic:claude-opus-5-5]',
+        '  classes:',
+        '    execution: { require: { tools: yes-please }, prefer: [vibes], binding: whenever }',
+      ].join('\n'),
+    );
+    const result = parseWorkspaceMd('qa/WORKSPACE.md', bad);
+    expect(result.contract).toBeNull();
+    expect(result.errors.every((e) => e.code === 'invalid_frontmatter')).toBe(true);
+    const messages = result.errors.map((e) => e.message).join('\n');
+    expect(messages).toContain('"claude-sonnet-5-5" is not <provider>:<model id>');
+    expect(messages).toContain('lists anthropic:claude-opus-5-5 twice');
+    expect(messages).toContain('require.tools must be true or false');
+    expect(messages).toContain('prefer must be a non-empty list');
+    expect(messages).toContain('binding must be approved or follow-line');
   });
 
   it('omitted optional keys stay absent from the contract', () => {
@@ -145,7 +192,7 @@ describe('parseWorkspaceMd (SPEC §3)', () => {
   });
 });
 
-describe('findBoundaries / boundaryFor (SPEC §2)', () => {
+describe('findBoundaries / boundaryFor', () => {
   const files = new Map<string, string>([
     ['qa/WORKSPACE.md', md('name: qa\ndescription: d\nadmin: admin')],
     ['qa/notes/WORKSPACE.md', md('name: notes\ndescription: d\nadmin: admin')],
@@ -200,7 +247,7 @@ describe('findBoundaries / boundaryFor (SPEC §2)', () => {
   });
 });
 
-describe('checkContent (SPEC §2 / §6, D23)', () => {
+describe('checkContent (UTF-8 text only, max 1 MiB, no binaries)', () => {
   it('normal markdown passes clean, including multibyte UTF-8', () => {
     expect(checkContent('a.md', Buffer.from('# Héllo — naïve café ✓\n', 'utf-8'))).toEqual([]);
   });

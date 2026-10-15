@@ -44,7 +44,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-describe('DraftStore (SPEC §4)', () => {
+describe('DraftStore', () => {
   it('a drafted edit wins over HEAD in overlay reads', async () => {
     await drafts.write(ALICE, 'qa/guide.md', 'edited\n', repo);
     expect(await overlay.read(ALICE, 'qa/guide.md')).toBe('edited\n');
@@ -151,7 +151,7 @@ describe('DraftStore (SPEC §4)', () => {
   });
 });
 
-describe('Overlay (SPEC §4, §13)', () => {
+describe('Overlay', () => {
   it('reads and lists the generated mirror, and drafts layer over everything', async () => {
     const gen = join(generatedRoot(dir), 'qa/extracted/reports');
     await mkdir(gen, { recursive: true });

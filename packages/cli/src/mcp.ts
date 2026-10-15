@@ -1,4 +1,6 @@
-// The engine's commands over MCP — every tool call acts as ONE fixed principal.
+// The engine's commands over MCP — every tool call acts as ONE fixed principal,
+// and the surface declares itself a machine: the engine refuses a machine's
+// answer to a human-only ask no matter whose name the call wears.
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { EngineError, type Engine } from '@ace-ai/sdk';
@@ -40,6 +42,8 @@ export function createMcpServer(engine: Engine, principal: string): McpServer {
       guarded(async () => {
         const content = await engine.read(principal, path);
         if (content === null) {
+          // read_denied here, run_not_found over HTTP (for its 404): both mean
+          // "nothing readable at that path" and neither says which.
           return refusal(
             new EngineError(
               'read_denied',
@@ -68,6 +72,76 @@ export function createMcpServer(engine: Engine, principal: string): McpServer {
   );
 
   server.registerTool(
+    'write',
+    {
+      description:
+        `Write one file into ${principal}'s private draft. Nothing is shared until settle, ` +
+        'where write authority is checked.',
+      inputSchema: {
+        path: z.string().describe('repo-relative path, e.g. qa/release-policy.md'),
+        content: z.string().describe('the whole file, replacing what the draft held'),
+      },
+    },
+    ({ path, content }) =>
+      guarded(async () => {
+        await engine.write(principal, path, content);
+        return ok({ written: path });
+      }),
+  );
+
+  server.registerTool(
+    'delete',
+    {
+      description: `Mark one file for deletion in ${principal}'s draft; settle makes it real.`,
+      inputSchema: { path: z.string().describe('repo-relative path') },
+    },
+    ({ path }) =>
+      guarded(async () => {
+        await engine.delete(principal, path);
+        return ok({ deleted: path });
+      }),
+  );
+
+  server.registerTool(
+    'diff',
+    {
+      description:
+        `${principal}'s draft: each path with the shared content beside the drafted one ` +
+        '(shared null = new file, content null = deletion).',
+      inputSchema: {},
+    },
+    () => guarded(async () => ok({ files: await engine.draft(principal) })),
+  );
+
+  // A lint refusal is a RESULT the agent must read and fix, so it is flagged
+  // isError but carries every finding — same philosophy as refusal().
+  server.registerTool(
+    'settle',
+    {
+      description:
+        `Settle ${principal}'s draft into one commit for the named workspaces. The one write ` +
+        'path: scopes are checked per workspace and every lint rule runs; a refusal lists ALL ' +
+        'findings at once.',
+      inputSchema: {
+        message: z.string().describe('commit message, one line on what this change is about'),
+        workspaces: z.array(z.string()).describe('workspace leaf names to settle, e.g. ["qa"]'),
+        files: z.array(z.string()).optional().describe('rel-path allowlist; default all drafted'),
+      },
+    },
+    ({ message, workspaces, files }) =>
+      guarded(async () => {
+        const r = await engine.settle({
+          principal,
+          workspaces,
+          message,
+          via: 'machine',
+          ...(files !== undefined ? { files } : {}),
+        });
+        return r.ok ? ok(r) : { ...ok(r), isError: true };
+      }),
+  );
+
+  server.registerTool(
     'list_kinds',
     {
       description: `List the tools and workflows ${principal} may dispatch — visible = callable.`,
@@ -92,18 +166,34 @@ export function createMcpServer(engine: Engine, principal: string): McpServer {
   );
 
   server.registerTool(
+    'pending_asks',
+    {
+      description:
+        `The asks ${principal} holds the answer scope for, soonest-expiring first. ` +
+        'A human-only ask is listed so you can tell the user about it; you may answer it ' +
+        'yourself only when `delegated` is true.',
+      inputSchema: {},
+    },
+    () => guarded(async () => ok({ asks: await engine.asks(principal) })),
+  );
+
+  server.registerTool(
     'resume',
     {
       description:
-        `Answer a waiting ask as ${principal}. A human-only ask refuses machine principals; ` +
-        'an ask meant for someone else refuses you.',
+        `Answer a waiting ask as ${principal}. This is a machine surface: a human-only ask ` +
+        'refuses every answer sent through it unless the user has settled a delegation ' +
+        'naming that step (pending_asks shows `delegated: true`) — otherwise the user ' +
+        'answers it from the CLI or chat. An ask meant for someone else refuses you.',
       inputSchema: {
         askId: z.string().describe('the askId from a waiting dispatch'),
         answer: z.record(z.string(), z.unknown()).optional().describe('answer matching the ask schema'),
       },
     },
     ({ askId, answer }) =>
-      guarded(async () => ok(await engine.resume(askId, answer ?? {}, principal))),
+      guarded(async () =>
+        ok(await engine.resume(askId, answer ?? {}, principal, { via: 'machine' })),
+      ),
   );
 
   server.registerTool(

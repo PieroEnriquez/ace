@@ -1,4 +1,4 @@
-// One engine per CLI invocation (SPEC §17): repo from ACE_REPO or the cwd, hosts = SDK adapters + demo payload.
+// One engine per CLI invocation: repo from ACE_REPO or the cwd, hosts = SDK adapters + demo payload.
 
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -8,15 +8,15 @@ import {
   EngineError,
   FileIdentityHost,
   FileRunStore,
+  OpenRouterModel,
   ScriptedModel,
   USERS_FILE,
   makeClientsHost,
+  routeModels,
   type ModelProvider,
   type SeedUser,
 } from '@ace-ai/sdk';
 import { demoCiRows, releaseDemoScript, testReportsConnector } from './demo.js';
-
-export const ANTHROPIC_DEMO_MODEL = 'claude-sonnet-5';
 
 export interface CliContext {
   engine: Engine;
@@ -63,13 +63,17 @@ export async function readUsers(repoPath: string): Promise<SeedUser[]> {
   );
 }
 
-// Offline scripted signoff demo unless ANTHROPIC_API_KEY is set.
-function pickModel(env: Record<string, string | undefined>): ModelProvider {
-  const key = env['ANTHROPIC_API_KEY'];
-  if (key !== undefined && key !== '') {
-    return new AnthropicModel({ apiKey: key, model: ANTHROPIC_DEMO_MODEL });
-  }
-  return new ScriptedModel(releaseDemoScript());
+// Keys decide which providers this host serves; WHICH model a step runs on
+// is the workflow's and the workspace contract's business, never an env
+// var's. No key at all is the offline scripted demo.
+export function modelsFromEnv(env: Record<string, string | undefined>): ModelProvider {
+  const anthropic = env['ANTHROPIC_API_KEY'];
+  const openrouter = env['OPENROUTER_API_KEY'];
+  const providers: Parameters<typeof routeModels>[0] = {};
+  if (anthropic !== undefined && anthropic !== '') providers.anthropic = new AnthropicModel({ apiKey: anthropic });
+  if (openrouter !== undefined && openrouter !== '') providers.openrouter = new OpenRouterModel({ apiKey: openrouter });
+  if (Object.keys(providers).length === 0) return new ScriptedModel(releaseDemoScript());
+  return routeModels(providers);
 }
 
 // Builds the engine ONCE for this invocation; callers must ctx.engine.close().
@@ -96,11 +100,13 @@ export async function buildContext(
     hosts: {
       identity: new FileIdentityHost(usersFilePath(repoPath)),
       clients: makeClientsHost(demoCiRows()),
-      model: pickModel(env),
+      model: modelsFromEnv(env),
       runs: new FileRunStore(join(repoPath, '.state', 'runs')),
     },
     connectors: [testReportsConnector()],
-    // A CLI process is one-shot: sync timer off, `ace sync` is the only trigger.
+    // Never armed here: one-shot commands exit before it would fire, and the
+    // long-lived `ace rpc` / `ace mcp` servers rely on `ace sync` run beside
+    // them. The expiry sweep keeps its default so parked asks still expire.
     syncEveryMs: 0,
   });
 

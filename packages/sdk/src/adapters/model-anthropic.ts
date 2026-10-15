@@ -1,15 +1,13 @@
 /**
- * Anthropic ModelProvider (SPEC §15, D12) over plain global fetch — no SDK.
+ * Anthropic ModelProvider over plain global fetch — no SDK.
  * Maps ONE tool call or the final content to the ModelTurn union. When
  * outputSchema is set, a 'respond only with JSON' system suffix asks for
  * JSON; a response that fails to parse comes back as the raw text in an
  * `output` turn, and the engine's schema validator drives the retry.
  *
- * SPEC NOTE (§16 gap): no error code exists for a model transport failure —
- * 'model_call_failed' is the missing name. Until the spec grows it, a bad
- * request (4xx: key, model, malformed body) throws
- * EngineError('invalid_input') and everything else (network, 429, 5xx)
- * rethrows as a plain Error.
+ * Error policy: a bad request (4xx: key, model, malformed body) throws
+ * EngineError('invalid_input'); everything else (network, 429, 5xx) throws
+ * EngineError('model_call_failed').
  */
 
 import { EngineError } from '../errors.js';
@@ -17,8 +15,6 @@ import type { ModelProvider, ModelRequest, ModelToolDef, ModelTurn } from '../ho
 
 export interface AnthropicModelOptions {
   apiKey: string;
-  model: string;
-  baseUrl?: string;
 }
 
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -38,6 +34,20 @@ export function toolNameMap(tools: readonly ModelToolDef[]): Map<string, string>
 
 export function jsonOnlySuffix(schema: object): string {
   return `\n\nRespond only with a single JSON value matching this JSON schema — no prose, no code fences: ${JSON.stringify(schema)}`;
+}
+
+/** The id the provider's API takes, from the catalog's `<provider>:<id>`.
+ *  Routing happened upstream (routeModels); a mismatch here is a wiring bug. */
+export function stripProvider(model: string, provider: string): string {
+  const prefix = `${provider}:`;
+  if (!model.startsWith(prefix) || model.length === prefix.length) {
+    throw new EngineError(
+      'provider_not_configured',
+      `${model} is not a ${provider} model id`,
+      `This adapter serves ${prefix}<id> only; route other providers to their adapter.`,
+    );
+  }
+  return model.slice(prefix.length);
 }
 
 /** Parses model text as JSON when a schema was requested; on failure the raw
@@ -60,11 +70,11 @@ interface AnthropicContentBlock {
 
 export class AnthropicModel implements ModelProvider {
   constructor(private readonly opts: AnthropicModelOptions) {
-    if (opts.apiKey === '' || opts.model === '') {
+    if (opts.apiKey === '') {
       throw new EngineError(
         'invalid_input',
-        'AnthropicModel needs a non-empty apiKey and model',
-        'Pass { apiKey, model } — e.g. from ANTHROPIC_API_KEY.',
+        'AnthropicModel needs a non-empty apiKey',
+        'Pass { apiKey } — e.g. from ANTHROPIC_API_KEY.',
       );
     }
   }
@@ -75,24 +85,26 @@ export class AnthropicModel implements ModelProvider {
     const nameByUri = new Map([...uriByName].map(([name, uri]) => [uri, name]));
 
     const body: Record<string, unknown> = {
-      model: this.opts.model,
+      model: stripProvider(req.model, 'anthropic'),
       max_tokens: MAX_TOKENS,
       system:
         req.outputSchema !== undefined ? req.system + jsonOnlySuffix(req.outputSchema) : req.system,
       messages: req.messages.map((m) => ({ role: m.role, content: m.content })),
     };
+    if (req.effort !== undefined) body['output_config'] = { effort: req.effort };
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({
         name: nameByUri.get(t.uri)!,
         description: t.description,
         input_schema: t.inputSchema,
       }));
+      // The loop protocol is one tool call per turn; only the first tool_use block is read.
+      body['tool_choice'] = { type: 'auto', disable_parallel_tool_use: true };
     }
 
-    const base = (this.opts.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
     let res: Response;
     try {
-      res = await fetch(`${base}/v1/messages`, {
+      res = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -114,7 +126,7 @@ export class AnthropicModel implements ModelProvider {
         throw new EngineError(
           'invalid_input',
           `anthropic /v1/messages returned ${res.status}: ${detail}`,
-          'Check the apiKey, model id, and baseUrl passed to AnthropicModel.',
+          'Check the apiKey and model id passed to AnthropicModel.',
         );
       }
       throw new EngineError(

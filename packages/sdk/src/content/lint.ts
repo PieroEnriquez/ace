@@ -1,10 +1,10 @@
 /**
- * The settle lints (SPEC §5, §6). Every rule inspects the STAGED set — the
+ * The settle lints. Every rule inspects the STAGED set — the
  * draft entries this settle would commit — against the post-state boundary
  * set (HEAD ⊕ staged WORKSPACE.md changes) and the settler's scopes.
  *
  * Invariants:
- *   - every violation is collected; no rule short-circuits (SPEC §5);
+ *   - every violation is collected; no rule short-circuits;
  *   - every finding names the file and carries a one-line fix;
  *   - frontmatter parse errors on staged WORKSPACE.md files are reported by
  *     findBoundaries (the caller merges them) — this module never
@@ -28,6 +28,10 @@ export interface StagedFile {
 }
 
 export interface LintCtx {
+  /** Formatted, e.g. 'user:alice' — the name a delegation must carry. */
+  settler: string;
+  /** Set when the settling surface declared itself a machine. */
+  via?: 'machine';
   settlerScopes: ScopeSet;
   /** Boundaries as they are AT HEAD ⊕ staged changes. */
   boundaries: Boundary[];
@@ -51,7 +55,7 @@ function wsLeaf(rel: string): string {
 /**
  * Runs every content/permission lint over the staged set, returning ALL
  * findings. Boundary-file frontmatter errors are the caller's to merge in
- * (findBoundaries surfaces them); everything else in SPEC §6 that doesn't
+ * (findBoundaries surfaces them); every other lint code that doesn't
  * concern tools/workflows lives here.
  */
 export async function lintSettle(staged: StagedFile[], ctx: LintCtx): Promise<LintError[]> {
@@ -134,7 +138,7 @@ export async function lintSettle(staged: StagedFile[], ctx: LintCtx): Promise<Li
           });
         }
       } else if (f.content !== null) {
-        // Genesis: you can't mint a lock you couldn't open (D28-③). Parse
+        // Genesis: you can't mint a lock you couldn't open. Parse
         // failures here are already reported via findBoundaries.
         const { contract } = parseWorkspaceMd(f.rel, f.content);
         if (contract !== null && !held.has(contract.admin)) {

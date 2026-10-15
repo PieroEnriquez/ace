@@ -1,6 +1,6 @@
 /**
- * Reads a tool's authority OFF THE SOURCE TEXT — never by executing it
- * (SPEC §7, D10, D19). A pragmatic token scan, deliberately conservative:
+ * Reads a tool's authority OFF THE SOURCE TEXT — never by executing it.
+ * A pragmatic token scan, deliberately conservative:
  * comments and string interiors are blanked first, then regex passes flag
  * imports and a depth-tracking walk extracts the defineTool literals.
  *
@@ -183,7 +183,7 @@ export function extractToolManifest(
       code: 'tool_shape',
       path: rel,
       message: `${rel}: ${message}`,
-      hint: 'Export exactly one defineTool({...}) as the default export (SPEC §7).',
+      hint: 'Export exactly one defineTool({...}) as the default export.',
     });
   };
   const literalsErr = (message: string): void => {
@@ -191,7 +191,7 @@ export function extractToolManifest(
       code: 'tool_literals',
       path: rel,
       message: `${rel}: ${message}`,
-      hint: 'Inline name/description/scope/clients as plain literals; no variables (SPEC §7).',
+      hint: 'Inline name/description/scope/clients as plain literals; no variables.',
     });
   };
 

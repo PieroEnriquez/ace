@@ -1,5 +1,5 @@
 /**
- * The git plane (SPEC §2, §5, D8). One content repo, one branch (`main`),
+ * The git plane. One content repo, one branch (`main`),
  * fast-forward only. Commits are built with a TEMPORARY index so concurrent
  * working-tree noise can never leak into a commit, and the ref moves through
  * a compare-and-swap (`update-ref <new> <expected>`) so a settle race loses

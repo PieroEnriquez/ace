@@ -1,5 +1,5 @@
 /**
- * Drafts (SPEC §4). Each principal has ONE draft spanning all workspaces,
+ * Drafts. Each principal has ONE draft spanning all workspaces,
  * persisted as a single JSON file under `<repo>/.state/drafts/` so it
  * survives restarts. Nothing in a draft is shared: reads layer it over the
  * repo (overlay.ts), and only settle turns entries into commits.
@@ -7,10 +7,10 @@
  * Invariants this module owns:
  *   - an edit whose bytes equal the shared version is not an edit — the
  *     entry is dropped (phantom drop), which is also what makes seeds
- *     idempotent (SPEC §14);
+ *     idempotent (re-applying a fully-applied seed settles nothing);
  *   - every entry remembers the head it was edited against (`baseSha`), so
  *     a moved main is reconciled file-by-file with `git merge-file`;
- *   - `extracted/` paths are refused here first — sync owns them (SPEC §13).
+ *   - `extracted/` paths are refused here first — sync owns them.
  *
  * All draft-file writes are atomic (tmp + rename): a crash mid-write leaves
  * the previous draft intact, never a truncated one.
@@ -98,7 +98,7 @@ export class DraftStore {
     await this.save(principal, entries);
   }
 
-  /** Re-base every entry whose baseSha is no longer main's head (SPEC §4):
+  /** Re-base every entry whose baseSha is no longer main's head:
    *  tombstones stay tombstones; edits 3-way merge against what HEAD has
    *  now. A conflict keeps the merged text WITH markers and flags the entry
    *  `conflicted` — shared content is never touched from here. After a

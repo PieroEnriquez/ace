@@ -1,10 +1,10 @@
 /**
- * Content reload (SPEC §10): walk HEAD, compile every workspace's tools and
+ * Content reload: walk HEAD, compile every workspace's tools and
  * workflows into kinds, and report every problem as a collected LintError —
  * a broken file yields no kind but never aborts the load. The caller
  * (engine.ts) hands the returned set to `registry.replaceAll`.
  *
- * The tool-scope ceiling (SPEC §6, `tool_scope_exceeds_workspace`): "a scope
+ * The tool-scope ceiling (`tool_scope_exceeds_workspace`): "a scope
  * the workspace may not grant" is read as membership in the OWNING
  * workspace's declared scope values — {read, write, admin} minus undefined.
  * A tool cannot demand an authority its workspace never mentions.
@@ -15,13 +15,15 @@ import type { WorkspaceContract } from '../content/frontmatter.js';
 import type { ContentRepo } from '../content/git.js';
 import { isWorkspaceMd } from '../content/lint.js';
 import { EngineError, type LintError } from '../errors.js';
+import { lintDelegationFile, parseDelegationFile, type Delegation } from './delegation-file.js';
 import { extractToolManifest } from './static-extract.js';
 import { compileTool } from './tool-compile.js';
-import { parseWorkflowFile } from './workflow-file.js';
+import { parseWorkflowFile, type WorkflowFile } from './workflow-file.js';
 import type { Kind } from './registry.js';
 
-const TOOL_REL = /^tools\/[^/]+\.ts$/;
-const WORKFLOW_REL = /^workflows\/[^/]+\.ya?ml$/;
+export const TOOL_REL = /^tools\/[^/]+\.ts$/;
+export const WORKFLOW_REL = /^workflows\/[^/]+\.ya?ml$/;
+export const DELEGATION_REL = /^delegations\/[^/]+\.ya?ml$/;
 
 /** The scope values a workspace's contract may grant: read/write/admin,
  *  minus the undefined ones. */
@@ -54,14 +56,15 @@ function relInBoundary(rel: string, boundary: Boundary | null): string | null {
 }
 
 /**
- * Compiles HEAD into the full kind set. Errors are collected per file;
- * `tool_collision` is checked across the whole set (sorted path order:
- * the earlier file keeps a contested URI, the later one gets the error).
+ * Compiles HEAD into the full kind set, plus the delegations that read
+ * against it. Errors are collected per file; `tool_collision` is checked
+ * across the whole set (sorted path order: the earlier file keeps a
+ * contested URI, the later one gets the error).
  */
 export async function loadKinds(
   repo: ContentRepo,
   opts: { cacheDir: string; toolModulePath: string },
-): Promise<{ kinds: Kind[]; errors: LintError[] }> {
+): Promise<{ kinds: Kind[]; delegations: Delegation[]; errors: LintError[] }> {
   const errors: LintError[] = [];
   const head = await repo.headSha();
   const rels = (await repo.listFiles(head)).sort();
@@ -76,6 +79,7 @@ export async function loadKinds(
   errors.push(...boundaryErrors);
 
   const kinds: Kind[] = [];
+  const delegationRels: string[] = [];
   const claimed = new Map<string, string>(); // uri -> rel that claimed it
   const claim = (uri: string, rel: string): boolean => {
     const holder = claimed.get(uri);
@@ -96,6 +100,11 @@ export async function loadKinds(
     const boundary = boundaryFor(rel, boundaries);
     const inWs = relInBoundary(rel, boundary);
     if (boundary === null || inWs === null) continue;
+
+    if (DELEGATION_REL.test(inWs)) {
+      delegationRels.push(rel);
+      continue;
+    }
 
     if (TOOL_REL.test(inWs)) {
       const source = (await repo.readAt(head, rel)) ?? '';
@@ -143,9 +152,24 @@ export async function loadKinds(
         description: workflow.description,
         scope: workflow.scope,
         workflow,
+        ...(boundary.contract.models !== undefined ? { models: boundary.contract.models } : {}),
       });
     }
   }
 
-  return { kinds, errors };
+  // Delegations read against the compiled workflows, so they load last.
+  const workflows = new Map<string, WorkflowFile>();
+  for (const kind of kinds) if (kind.type === 'workflow') workflows.set(kind.uri, kind.workflow);
+  const delegations: Delegation[] = [];
+  for (const rel of delegationRels) {
+    const content = (await repo.readAt(head, rel)) ?? '';
+    const { delegation, errors: fileErrors } = parseDelegationFile(rel, content);
+    errors.push(...fileErrors);
+    if (delegation === null) continue;
+    const lintErrors = lintDelegationFile(delegation, { workflows });
+    errors.push(...lintErrors);
+    if (lintErrors.length === 0) delegations.push(delegation);
+  }
+
+  return { kinds, delegations, errors };
 }

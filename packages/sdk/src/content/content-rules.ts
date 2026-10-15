@@ -1,5 +1,5 @@
 /**
- * Content rules (SPEC §2, D23): only UTF-8 text ships, at most 1 MiB per
+ * Content rules: only UTF-8 text ships, at most 1 MiB per
  * file. The same rules gate both settle (as lint) and connector sync (which
  * bypasses lint and must enforce them itself), so they live here once.
  */
@@ -27,7 +27,7 @@ export function checkContent(rel: string, bytes: Uint8Array): LintError[] {
       code: 'not_text',
       path: rel,
       message: `${rel} is not UTF-8 text`,
-      hint: 'Remove the file; binaries don\'t ship (D23).',
+      hint: 'Remove the file; binaries don\'t ship.',
     });
   }
 

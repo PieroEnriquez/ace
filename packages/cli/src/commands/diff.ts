@@ -1,6 +1,6 @@
 // `ace diff`: render the draft as a hand-rolled unified-ish line diff.
 
-import { ContentRepo, DraftStore, type DraftEntry } from '@ace-ai/sdk';
+import type { DraftEntry } from '@ace-ai/sdk';
 import { withContext, type Io } from './index.js';
 
 interface DiffOp {
@@ -86,17 +86,12 @@ export function renderDiff(
 
 export async function cmdDiff(as: string | undefined, io: Io): Promise<number> {
   return withContext(as, async (ctx) => {
-    const entries = await new DraftStore(ctx.repoPath).load(ctx.principal);
-    if (entries.size === 0) {
+    const files = await ctx.engine.draft(ctx.principal);
+    if (files.length === 0) {
       io.out(`draft is empty for ${ctx.principal}`);
       return 0;
     }
-    const repo = await ContentRepo.open(ctx.repoPath);
-    const head = await repo.headSha();
-    for (const rel of [...entries.keys()].sort()) {
-      const entry = entries.get(rel)!;
-      io.out(renderDiff(rel, await repo.readAt(head, rel), entry));
-    }
+    for (const f of files) io.out(renderDiff(f.rel, f.shared, f));
     return 0;
   });
 }

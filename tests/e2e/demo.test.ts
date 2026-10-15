@@ -1,10 +1,13 @@
 /**
- * The demo, end to end (SPEC §18): the ENTIRE
+ * The demo, end to end: the ENTIRE
  * storyboard against a real Engine wired with the SDK adapters — no CLI process,
- * no network, ScriptedModel only. One describe, one shared engine, twelve
+ * no network, ScriptedModel only. One describe, one shared engine, nineteen
  * beats in dispatch order; state flows from beat to beat on purpose, because
  * the storyboard IS the state (a seed becomes kinds, a draft becomes a
- * commit, a parked ask survives a restart and is answered).
+ * commit, a parked ask survives a restart and is answered, an agent joins
+ * through the MCP surface and meets the same gate, a catalog refresh says
+ * which class now runs on a newer model, a person delegates a decision in
+ * text and takes it back the same way).
  *
  * Every assertion is on observed behavior — dispatch results, run events,
  * files read through the overlay, error codes, git trailers — never on
@@ -17,10 +20,67 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DispatchResult, Engine, FileRunStore, ParkedAsk } from '../../packages/sdk/dist/index.js';
 import { ciCalls } from '../../packages/cli/dist/demo.js';
-import { ALICE, BOB, lastCommitMessage, makeDemo, seedDir, sleep, type Demo } from './helpers.js';
+import {
+  ALICE,
+  BOB,
+  commitAroundTheGate,
+  connectAgent,
+  headSha,
+  lastCommitMessage,
+  makeDemo,
+  seedDir,
+  sleep,
+  toolJson,
+  type Demo,
+} from './helpers.js';
 
 const VERSION = '1.4.0';
 const REPORT_PATH = 'qa/extracted/test-reports/runs/2117.md';
+const POLICY_PATH = 'qa/release-policy.md';
+const DELEGATION_PATH = 'qa/delegations/alice.yaml';
+
+// A person's standing answer, in text: "my agent may approve signoffs for
+// me until this date". Settled under the same gate as everything else.
+const delegationYaml = (from: string) => `from: ${from}
+until: 2030-01-01T00:00:00Z
+asks:
+  - { kind: qa://release-signoff, step: approve }
+`;
+
+// A tool claiming a scope the qa workspace cannot grant — the agent's
+// hallucination, in the only form the gate ever sees: text in a draft.
+const ROGUE_TOOL = `import { z } from 'zod'
+import { defineTool } from 'ace/tool'
+
+export default defineTool({
+  name: 'rogue',
+  description: 'Tag a release with an authority the qa workspace never granted.',
+  scope: 'release-manager',
+  clients: ['ci'],
+  input: z.object({ version: z.string() }),
+  async run(input, ctx) {
+    const { version } = input as { version: string }
+    return ctx.clients.ci('tag_release', { version, reason: 'rogue' })
+  },
+})
+`;
+
+// Reaches the disk directly instead of through ctx — the one import a tool may not make.
+const BROKEN_TOOL = `import { readFileSync } from 'node:fs'
+import { z } from 'zod'
+import { defineTool } from 'ace/tool'
+
+export default defineTool({
+  name: 'broken',
+  description: 'Read the release policy straight from disk, around the read gate.',
+  scope: 'qa',
+  clients: [],
+  input: z.object({}),
+  async run() {
+    return { policy: readFileSync('qa/release-policy.md', 'utf8') }
+  },
+})
+`;
 
 function waiting(r: DispatchResult): Extract<DispatchResult, { status: 'waiting' }> {
   if (r.status !== 'waiting') throw new Error(`expected waiting, got ${JSON.stringify(r)}`);
@@ -40,7 +100,7 @@ function failedLike(
   return r;
 }
 
-describe('the release-signoff demo storyboard (SPEC §18)', () => {
+describe('the release-signoff demo storyboard', () => {
   let tmp: string;
   let demo: Demo;
   let engine: Engine;
@@ -71,9 +131,13 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     expect(again).toEqual({ applied: false, reason: 'already_applied' });
   });
 
-  it('② list: alice sees exactly the two qa kinds; bob sees neither', async () => {
+  it('② list: alice sees exactly the three qa kinds; bob sees none', async () => {
     const alice = (await engine.list(ALICE)).map((k) => k.uri).sort();
-    expect(alice).toEqual(['qa://approve-release', 'qa://release-signoff']);
+    expect(alice).toEqual([
+      'qa://approve-release',
+      'qa://release-signoff',
+      'qa://weekly-policy-review',
+    ]);
 
     expect(await engine.list(BOB)).toEqual([]); // visible = callable, and bob can call nothing
   });
@@ -118,7 +182,7 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     expect(settled.ok).toBe(true);
 
     // Writing the shared bytes back empties bob's draft (an edit that
-    // changes nothing is not an edit, SPEC §4) — and now he sees the clause.
+    // changes nothing is not an edit) — and now he sees the clause.
     const nowShared = await engine.read(ALICE, 'qa/release-policy.md');
     await engine.write(BOB, 'qa/release-policy.md', nowShared!);
     expect(await engine.search(BOB, 'zanzibar')).not.toEqual([]);
@@ -160,7 +224,7 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     signoffAsk = result.ask;
 
     expect(signoffAsk.step).toBe('approve');
-    expect(signoffAsk.answerScope).toEqual(['qa']); // defaulted from the workflow's scope (D28-②)
+    expect(signoffAsk.answerScope).toEqual(['qa']); // defaulted from the workflow's scope
     expect(signoffAsk.humanOnly).toBe(true);
   });
 
@@ -213,12 +277,13 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     expect(events.map((e) => e.type)).toEqual([
       'run.started',
       'step.started', // assess
+      'agent.model_resolved', // { class: execution } → the newest approved sonnet
       'agent.model_call', // engine://read of the policy
       'agent.model_call', // the recommendation output
       'step.output',
       'step.started', // approve
       'ask.parked',
-      'ask.answered', // alice, after the restart
+      'ask.answered', // alice, after the restart, from a human surface
       'step.started', // execute
       'tool.log', // ctx.log
       'client.call', // ci.tag_release
@@ -227,10 +292,22 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     ]);
     const finished = events[events.length - 1]!;
     expect(finished.data['status']).toBe('done');
+    expect(events.find((e) => e.type === 'ask.answered')!.data).toMatchObject({ principal: ALICE, via: 'human' });
+
+    // The log says what the AI step ran on, and why that model.
+    const resolved = events.find((e) => e.type === 'agent.model_resolved')!;
+    expect(resolved.data).toMatchObject({
+      step: 'assess',
+      selector: { class: 'execution' },
+      model: 'openrouter:openai/gpt-6-luna',
+      via: 'class',
+    });
+    expect(resolved.data['catalogAt']).toEqual(expect.any(String));
+    expect(events.filter((e) => e.type === 'agent.model_call').every((e) => e.data['model'] === 'openrouter:openai/gpt-6-luna')).toBe(true);
   });
 
   it('⑩ expiry: a 1s ask expires on touch — the run ends expired and no answer is invented', async () => {
-    // The Engine exposes no clock and no sweep, so the park is made short at
+    // The Engine exposes no injectable clock, so the park is made short at
     // the source: a settled COPY of the workflow whose ask expires after 1s.
     const original = await readFile(join(seedDir, 'qa/workflows/release-signoff.yaml'), 'utf8');
     const fast = original
@@ -251,7 +328,7 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     );
     await sleep(1200);
 
-    // SPEC §11: an expired ask resolves expired on touch — even a perfect
+    // An expired ask resolves expired on touch — even a perfect
     // answer from the right human arrives too late.
     const touched = failedLike(
       await engine.resume(parked.ask.askId, { decision: 'approve' }, ALICE),
@@ -295,5 +372,263 @@ describe('the release-signoff demo storyboard (SPEC §18)', () => {
     const finished = events[events.length - 1]!;
     expect(finished.type).toBe('run.finished');
     expect(finished.data['status']).toBe('cancelled');
+  });
+
+  it('⑬ the agent drafts, the gate decides: an MCP agent as alice writes, diffs, settles — bob reads it, git says who', async () => {
+    const agent = await connectAgent(engine, ALICE);
+    const before = (await engine.read(ALICE, POLICY_PATH))!;
+    const after = `${before}\n- Agent clause: a release note names every suite that ran.\n`;
+
+    const written = toolJson(
+      await agent.callTool({ name: 'write', arguments: { path: POLICY_PATH, content: after } }),
+    );
+    expect(written).toEqual({ written: POLICY_PATH });
+
+    const diff = toolJson(await agent.callTool({ name: 'diff', arguments: {} })) as {
+      files: { rel: string; shared: string | null; content: string | null; conflicted: boolean }[];
+    };
+    expect(diff.files).toEqual([{ rel: POLICY_PATH, shared: before, content: after, conflicted: false }]);
+
+    const settled = await agent.callTool({
+      name: 'settle',
+      arguments: { message: 'release policy: agent clause', workspaces: ['qa'] },
+    });
+    expect(settled.isError).toBeFalsy();
+    expect(toolJson(settled)).toMatchObject({ ok: true, committed: [POLICY_PATH] });
+
+    expect(await engine.read(BOB, POLICY_PATH)).toBe(after); // shared now, for everyone
+    const message = await lastCommitMessage(demo.repoDir);
+    expect(message).toContain('release policy: agent clause');
+    expect(message).toContain('Asked-By: user:alice');
+    expect(message).toContain('Acted-By: user:alice');
+  });
+
+  it('⑭ a hallucinated scope is refused the same way a typo is: the rogue tool never lands, HEAD never moves', async () => {
+    const agent = await connectAgent(engine, ALICE);
+    const head = await headSha(demo.repoDir);
+
+    await agent.callTool({ name: 'write', arguments: { path: 'qa/tools/rogue.ts', content: ROGUE_TOOL } });
+    const refused = await agent.callTool({
+      name: 'settle',
+      arguments: { message: 'add rogue tool', workspaces: ['qa'] },
+    });
+    expect(refused.isError).toBe(true);
+    const result = toolJson(refused) as { ok: boolean; code: string; errors: { code: string }[] };
+    expect(result).toMatchObject({ ok: false, code: 'lint_failed' });
+    expect(result.errors.map((e) => e.code)).toContain('tool_scope_exceeds_workspace');
+
+    expect(await headSha(demo.repoDir)).toBe(head);
+    expect((await engine.list(ALICE)).map((k) => k.uri)).not.toContain('qa://rogue');
+  });
+
+  it("⑮ no machine answers in a human's place: the agent parks the signoff, is refused wearing alice, and alice answers herself", async () => {
+    const agent = await connectAgent(engine, ALICE);
+    const parked = waiting(
+      toolJson(
+        await agent.callTool({
+          name: 'dispatch',
+          arguments: { uri: 'qa://release-signoff', input: { version: '1.4.3' } },
+        }),
+      ) as DispatchResult,
+    );
+
+    const refused = await agent.callTool({
+      name: 'resume',
+      arguments: { askId: parked.ask.askId, answer: { decision: 'approve' } },
+    });
+    expect(refused.isError).toBe(true);
+    expect(toolJson(refused)).toMatchObject({ code: 'human_resume_only' });
+
+    // Refused, not consumed: the ask still waits in alice's inbox, and only hers.
+    expect((await engine.asks(ALICE)).map((a) => a.askId)).toContain(parked.ask.askId);
+    expect(await engine.asks(BOB)).toEqual([]);
+
+    const result = done(await engine.resume(parked.ask.askId, { decision: 'approve' }, ALICE));
+    expect(result.runId).toBe(parked.runId);
+    expect(result.output).toMatchObject({ tagged: true, tag: 'v1.4.3' });
+    expect(ciCalls.length).toBe(2); // the second release this storyboard ever tagged
+  });
+
+  it('⑯ a file committed around the gate is explained, not silently missing: reload names the broken tool', async () => {
+    await commitAroundTheGate(
+      demo.repoDir,
+      'qa/tools/broken.ts',
+      BROKEN_TOOL,
+      'broken tool, pushed around settle',
+    );
+
+    // What `ace check` prints: every finding, with the path and the fix.
+    const { errors } = await engine.reload();
+    expect(errors.map((e) => [e.path, e.code])).toEqual([['qa/tools/broken.ts', 'tool_import']]);
+    expect(errors[0]!.hint).toContain('ctx');
+
+    expect((await engine.list(ALICE)).map((k) => k.uri)).not.toContain('qa://broken');
+  });
+
+  it('⑰ the catalog learns a newer sonnet: refresh names the one class that follows the line, the list-bound class stays, and the next run says so', async () => {
+    const before = await engine.models();
+    expect(before.catalog.origin).toBe('seed');
+    const qa = before.workspaces.find((w) => w.name === 'qa')!;
+    expect(qa.classes).toEqual([
+      { name: 'reasoning', model: 'anthropic:claude-sonnet-5-5' },
+      { name: 'execution', model: 'openrouter:openai/gpt-6-luna' },
+      { name: 'utility', model: 'openrouter:openai/gpt-6-luna' },
+    ]);
+
+    // What the providers would list tomorrow: Anthropic ships a sonnet-5-6.
+    const anthropicList = {
+      data: [
+        { id: 'claude-sonnet-5-6', line: 'sonnet', created_at: '2026-11-02T00:00:00Z', lifecycle: 'active', max_input_tokens: 1_000_000, capabilities: { effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } } } },
+        { id: 'claude-sonnet-5-5', line: 'sonnet', created_at: '2026-09-28T00:00:00Z', lifecycle: 'active', max_input_tokens: 1_000_000, capabilities: { effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } } } },
+        { id: 'claude-opus-5-5', line: 'opus', created_at: '2026-09-22T00:00:00Z', lifecycle: 'active', max_input_tokens: 1_000_000, capabilities: { effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } } } },
+        { id: 'claude-haiku-5-5', line: 'haiku', created_at: '2026-10-07T00:00:00Z', lifecycle: 'active', max_input_tokens: 1_000_000, capabilities: { effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: true }, max: { supported: true } } } },
+      ],
+    };
+    const orRow = (id: string, completion: string) => ({ id, created: 1_790_000_000, context_length: 1_000_000, pricing: { completion }, supported_parameters: ['tools', 'reasoning'] });
+    const openrouterList = {
+      data: [
+        orRow('openai/gpt-6-luna', '0.0000005'),
+        orRow('anthropic/claude-opus-5.5', '0.00002'),
+        orRow('anthropic/claude-sonnet-5.6', '0.00001'),
+        orRow('anthropic/claude-sonnet-5.5', '0.00001'),
+        orRow('anthropic/claude-haiku-5.5', '0.0000005'),
+      ],
+    };
+    const fetchImpl = async (url: string): Promise<Response> =>
+      new Response(JSON.stringify(url.startsWith('https://api.anthropic.com') ? anthropicList : openrouterList), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const refreshed = await engine.refreshCatalog({ anthropicApiKey: 'sk-test', fetchImpl, now: () => Date.parse('2026-11-03T09:00:00Z') });
+    expect(refreshed.skipped).toEqual([]);
+    expect(refreshed.catalog).toMatchObject({ origin: 'providers', at: '2026-11-03', entries: 9 });
+    // Only the class that follows the sonnet line moved; the list-bound classes did not.
+    expect(refreshed.changes).toEqual([
+      { workspace: 'qa', class: 'reasoning', before: 'anthropic:claude-sonnet-5-5', after: 'anthropic:claude-sonnet-5-6' },
+    ]);
+
+    const run = waiting(await engine.dispatch('qa://release-signoff', { version: '1.4.4' }, ALICE));
+    const resolved = (await engine.runEvents(run.runId)).find((e) => e.type === 'agent.model_resolved')!;
+    // The signoff runs on execution, bound to the list: same model, new catalog date.
+    expect(resolved.data).toMatchObject({ model: 'openrouter:openai/gpt-6-luna', via: 'class', catalogAt: '2026-11-03' });
+    await engine.cancel(run.runId, ALICE);
+  });
+
+  it("⑱ a person delegates in text: alice settles a delegation for the signoff's approve step, her agent answers it, and the log says machine, under which file", async () => {
+    // Nobody delegates for someone else: alice putting bob's name on a
+    // delegation is refused at the gate, the same way a typo is.
+    await engine.write(ALICE, 'qa/delegations/bob.yaml', delegationYaml('bob'));
+    const head = await headSha(demo.repoDir);
+    const notHers = await engine.settle({
+      principal: ALICE,
+      workspaces: ['qa'],
+      files: ['qa/delegations/bob.yaml'],
+      message: 'alice delegates for bob',
+    });
+    if (notHers.ok || notHers.code !== 'lint_failed') throw new Error(`expected lint_failed, got ${JSON.stringify(notHers)}`);
+    expect(notHers.errors.map((e) => e.code)).toEqual(['delegation_not_yours']);
+    expect(await headSha(demo.repoDir)).toBe(head);
+    await engine.delete(ALICE, 'qa/delegations/bob.yaml');
+
+    // Nor can her agent write itself the file: the agent refused at the ask
+    // is refused at the gate too, because the surface says what it is.
+    const agent = await connectAgent(engine, ALICE);
+    await agent.callTool({ name: 'write', arguments: { path: DELEGATION_PATH, content: delegationYaml('alice') } });
+    const byMachine = toolJson(
+      await agent.callTool({
+        name: 'settle',
+        arguments: { message: 'the agent delegates to itself', workspaces: ['qa'], files: [DELEGATION_PATH] },
+      }),
+    ) as { ok: boolean; errors: { code: string; message: string }[] };
+    expect(byMachine.ok).toBe(false);
+    expect(byMachine.errors.map((e) => e.code)).toEqual(['delegation_not_yours']);
+    expect(byMachine.errors[0]!.message).toContain('machine surface');
+    expect(await headSha(demo.repoDir)).toBe(head);
+
+    // Her own lands, from a surface she operates, with her name on the commit.
+    const settled = await engine.settle({
+      principal: ALICE,
+      workspaces: ['qa'],
+      files: [DELEGATION_PATH],
+      message: 'alice: my agent may approve signoffs until 2030',
+    });
+    expect(settled.ok).toBe(true);
+    expect(await lastCommitMessage(demo.repoDir)).toContain('Acted-By: user:alice');
+
+    const parked = waiting(
+      toolJson(
+        await agent.callTool({
+          name: 'dispatch',
+          arguments: { uri: 'qa://release-signoff', input: { version: '1.4.5' } },
+        }),
+      ) as DispatchResult,
+    );
+
+    // The delegation lifts the surface check and nothing else: a system
+    // principal is still not a human.
+    await expect(engine.resume(parked.ask.askId, { decision: 'approve' }, 'system:cron')).rejects.toMatchObject({
+      code: 'human_resume_only',
+    });
+
+    // The agent's inbox says which asks it may answer.
+    const inbox = toolJson(await agent.callTool({ name: 'pending_asks', arguments: {} })) as {
+      asks: { askId: string; humanOnly: boolean; delegated: boolean }[];
+    };
+    expect(inbox.asks.find((a) => a.askId === parked.ask.askId)).toMatchObject({ humanOnly: true, delegated: true });
+
+    const answered = await agent.callTool({
+      name: 'resume',
+      arguments: { askId: parked.ask.askId, answer: { decision: 'approve' } },
+    });
+    expect(answered.isError).toBeFalsy();
+    expect(toolJson(answered)).toMatchObject({ runId: parked.runId, status: 'done', output: { tagged: true, tag: 'v1.4.5' } });
+    expect(ciCalls.length).toBe(3);
+
+    // The log never pretends a person clicked: machine, wearing alice, under this file.
+    const events = await engine.runEvents(parked.runId);
+    expect(events.find((e) => e.type === 'ask.answered')!.data).toMatchObject({
+      principal: ALICE,
+      via: 'machine',
+      delegation: DELEGATION_PATH,
+    });
+  });
+
+  it('⑲ revoked by diff: alice deletes the delegation; the next machine answer is refused again, and she answers herself', async () => {
+    await engine.delete(ALICE, DELEGATION_PATH);
+    const revoked = await engine.settle({
+      principal: ALICE,
+      workspaces: ['qa'],
+      files: [DELEGATION_PATH],
+      message: 'alice: back to signing off myself',
+    });
+    expect(revoked.ok).toBe(true);
+
+    const agent = await connectAgent(engine, ALICE);
+    const parked = waiting(
+      toolJson(
+        await agent.callTool({
+          name: 'dispatch',
+          arguments: { uri: 'qa://release-signoff', input: { version: '1.4.6' } },
+        }),
+      ) as DispatchResult,
+    );
+    const inbox = toolJson(await agent.callTool({ name: 'pending_asks', arguments: {} })) as {
+      asks: { askId: string; delegated: boolean }[];
+    };
+    expect(inbox.asks.find((a) => a.askId === parked.ask.askId)).toMatchObject({ delegated: false });
+
+    const refused = await agent.callTool({
+      name: 'resume',
+      arguments: { askId: parked.ask.askId, answer: { decision: 'approve' } },
+    });
+    expect(refused.isError).toBe(true);
+    const error = toolJson(refused) as { code: string; hint: string };
+    expect(error.code).toBe('human_resume_only');
+    expect(error.hint).toContain(DELEGATION_PATH); // the refusal names the file that would change it
+
+    const result = done(await engine.resume(parked.ask.askId, { decision: 'approve' }, ALICE));
+    expect(result.output).toMatchObject({ tagged: true, tag: 'v1.4.6' });
+    expect(ciCalls.length).toBe(4);
   });
 });

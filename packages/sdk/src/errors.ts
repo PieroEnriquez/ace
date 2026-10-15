@@ -1,12 +1,12 @@
 /**
  * Every engine error is { code, message, hint }: a stable machine-readable
- * code, a human sentence, and one line saying what to do about it (SPEC §16).
+ * code, a human sentence, and one line saying what to do about it.
  * Hints are part of the public contract — an AI integrator recovers from the
  * hint, not from a stack trace.
  */
 
 export const ERROR_CODES = [
-  // settle / lint (SPEC §6)
+  // settle / lint
   'read_denied',
   'write_denied',
   'admin_denied',
@@ -30,7 +30,15 @@ export const ERROR_CODES = [
   'workflow_scope_missing',
   'workflow_scope_not_held',
   'agent_tools_not_route',
-  // engine (SPEC §16)
+  'model_literal',
+  'model_class_unknown',
+  'model_exceeds_workspace',
+  'model_unknown',
+  'model_unresolvable',
+  'delegation_invalid',
+  'delegation_not_yours',
+  // engine
+  'provider_not_configured',
   'unknown_kind',
   'scope_denied',
   'invalid_input',
@@ -50,7 +58,7 @@ export const ERROR_CODES = [
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-/** One lint finding (SPEC §6). A settle collects EVERY finding before
+/** One lint finding. A settle collects EVERY finding before
  *  returning — no rule short-circuits. */
 export interface LintError {
   code: ErrorCode;

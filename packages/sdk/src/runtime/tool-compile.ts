@@ -1,6 +1,6 @@
 /**
- * Compiles a tool source into a loadable module behind the import wall
- * (SPEC §7, D10, D19): esbuild bundles the source with exactly two
+ * Compiles a tool source into a loadable module behind the import wall:
+ * esbuild bundles the source with exactly two
  * resolvable specifiers — 'ace/tool' (the runtime module, bundled
  * in) and 'zod' — and refuses everything else. The loaded module is then
  * byte-checked against the source-text manifest: a module cannot lie about
@@ -9,7 +9,7 @@
  * Output is keyed by sha256(source) in cacheDir; a cache hit skips the
  * build but never the manifest re-verification. Any esbuild failure —
  * unresolvable import or otherwise — surfaces as EngineError('tool_import'),
- * per the spec's "unresolvable → tool_import" contract.
+ * the one code for anything the import wall refuses.
  */
 
 import { createHash } from 'node:crypto';
@@ -81,7 +81,7 @@ export async function compileTool(
     throw new EngineError(
       'tool_shape',
       `${rel} yields no manifest`,
-      'Export exactly one defineTool({...}) as the default export (SPEC §7).',
+      'Export exactly one defineTool({...}) as the default export.',
     );
   }
 
@@ -128,7 +128,7 @@ export async function compileTool(
     throw new EngineError(
       'tool_shape',
       `${rel} failed to evaluate: ${msg}`,
-      'The tool module must evaluate to a clean defineTool default export (SPEC §7).',
+      'The tool module must evaluate to a clean defineTool default export.',
     );
   }
 
@@ -137,7 +137,7 @@ export async function compileTool(
     new EngineError(
       'tool_shape',
       `${rel}: ${why} — a module cannot lie about its authority`,
-      'Make the source literals and the exported object agree (SPEC §7).',
+      'Make the source literals and the exported object agree.',
     );
   const def = mod['default'] as Record<string, unknown> | null | undefined;
   if (typeof def !== 'object' || def === null) throw lie('the default export is not a tool object');

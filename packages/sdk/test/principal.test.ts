@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EngineError, formatPrincipal, parsePrincipal } from '../src/index.js';
 
-describe('principal names (SPEC §9)', () => {
+describe('principal names', () => {
   it('parses the two v1 shapes', () => {
     expect(parsePrincipal('user:alice')).toEqual({ kind: 'user', id: 'alice' });
     expect(parsePrincipal('system:cron')).toEqual({ kind: 'system', name: 'cron' });

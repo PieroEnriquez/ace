@@ -4,7 +4,8 @@ The library runs inside your app. You implement four small interfaces, point
 `Engine.create` at a content repo, and everything else — the write gate, the
 permission algebra, workflows, waits, sync, seeds — comes with it. This page
 is the whole integration story; it was written from a real first-integrator's
-friction log, so the traps below are the ones that actually bite.
+friction log, so the traps below are the ones that actually bite. What goes
+IN the repo (contracts, tools, workflows, seeds) is `docs/AUTHORING.md`.
 
 ## The minimal working embedding
 
@@ -44,7 +45,8 @@ const engine = await Engine.create({
 
 // seeds/ ships in the repo, not the npm packages — copy seeds/default
 // next to your app (or write your own seed directory) and point at it:
-await engine.applySeed('./seeds/default', 'user:alice');
+const seed = await engine.applySeed('./seeds/default', 'user:alice');
+if (!seed.applied) throw new Error(JSON.stringify(seed));   // never throws on its own
 const r = await engine.dispatch('qa://release-signoff', { version: '1.4.0' }, 'user:alice');
 // r.status === 'waiting' → r.ask.askId is what a human answers, later:
 await engine.resume(r.ask.askId, { decision: 'approve' }, 'user:alice');
@@ -70,19 +72,39 @@ await engine.close();
    `dispatch`.
 4. **Timers.** `Engine.create` starts two unref'd intervals (connector sync,
    expired-ask sweep). In a long-lived server keep them; in a one-shot
-   script pass `0` for both, or your process lingers on pending work.
+   script pass `0` for both so a sync or sweep never fires mid-script;
+   they are unref'd, so they will not keep the process alive either way.
 
 ## The model loop
 
 `ModelProvider.complete()` is called once per model turn; the full protocol
 (message echo format, the 8-turn cap, the single schema retry) is documented
 on the interface itself in `packages/sdk/src/hosts.ts` — read that
-comment before writing an adapter. Two ready-made adapters ship in
-`@ace-ai/sdk` (`AnthropicModel`, `OpenAIModel`), plus
-`ScriptedModel` for deterministic offline runs. Every agent step also gets
-the built-in `engine://read` tool — your model can read repo files the run's
-principal may see, which is how a scripted model can still genuinely consult
-the policy it reasons about.
+comment before writing an adapter. Every request names its model as
+`<provider>:<id>` and may carry an `effort` level: the engine resolved both
+from the step's selector, the workspace's `models:` block and the catalog
+on disk, and recorded the choice as an `agent.model_resolved` event before
+the first turn. Your provider serves the id or throws
+`provider_not_configured`; it never substitutes. Two adapters ship in
+`@ace-ai/sdk` (`AnthropicModel`, `OpenRouterModel`), `routeModels({...})`
+composes them by prefix, and `ScriptedModel` ignores the id for
+deterministic offline runs. The reference CLI builds the router from
+whichever of `ANTHROPIC_API_KEY` and `OPENROUTER_API_KEY` are set, in the
+environment or in a `.env` at the checkout root; neither means the
+scripted demo. Those two are a host choice, and the
+one-method interface is how an embedder adds a third. Every agent step
+also gets the built-in `engine://read` tool — your model can read shared
+and synced repo files the run's scopes (captured at dispatch) allow, never
+anyone's private draft, which is how a scripted model can still genuinely
+consult the policy it reasons about.
+
+The catalog (`packages/sdk/src/models/catalog.ts`) is host state at
+`<repo>/.state/models/catalog.json`, seeded from a snapshot in the SDK
+and rewritten only by `engine.refreshCatalog()`, which fetches the
+providers' lists (OpenRouter needs no key; Anthropic is skipped without
+one) and returns every class whose resolution moved. Resolution reads the
+file at each agent step start, so a refresh takes effect without a
+restart.
 
 ## Run storage
 
@@ -105,12 +127,18 @@ in-memory store demos fine and loses exactly that.
 | call | what it does |
 |---|---|
 | `read / write / delete / listFiles / search (principal, …)` | overlay access; reads are scope-gated, writes land in the caller's private draft |
-| `settle(input)` | the one write path — see SPEC §5 |
+| `settle(input)` | the one write path: lint, then one fast-forward commit; `lint_failed` or `fast_forward_required` otherwise. `via: 'machine'` declares the surface, and a delegation file is then refused |
+| `resume(askId, answer, principal, { via?: 'machine' })` | answer an ask; a surface that is not a person says so with `via`, and a `humanOnly` ask then needs a delegation file from that user |
 | `list(principal)` | the kinds that principal could dispatch (objects with `.uri`, `.description`, `.scope`) |
+| `asks(principal)` | that principal's pending asks — the inbox; the askId a human answers; `delegated` says a machine wearing the caller may answer it |
+| `draft(principal)` | the caller's staged files, each beside what HEAD holds (`conflicted` flags a HEAD change underneath) |
+| `cancel(runId, principal)` | end a running or waiting run; its ask stops being answerable |
 | `runs(filter?) / runEvents(runId)` | summaries and the full event log |
 | `sync(workspace?)` | run connectors now |
+| `models()` | every workspace's model classes and what each resolves to against the catalog on disk |
+| `refreshCatalog({ anthropicApiKey?, fetchImpl? })` | fetch the providers' model lists, write the catalog, return the classes whose resolution changed |
 | `expireSweep()` | expire due asks now (the timer does this for you) |
-| `reload()` | recompile content; done automatically at boot and after every settle |
+| `reload()` | recompile content; done automatically at boot and after every settle that lands a commit |
 
-The contracts behind all of it live in `docs/SPEC.md`. When code and spec
-disagree, one of them is wrong — tell us.
+The idea behind all of it is in `THESIS.md` at the repo root; the tests are
+the contract. When code and this guide disagree, one of them is wrong — tell us.

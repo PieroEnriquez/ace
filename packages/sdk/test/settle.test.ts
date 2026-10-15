@@ -68,7 +68,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-describe('settle — the golden path (SPEC §5)', () => {
+describe('settle — the golden path', () => {
   it('genesis: creating a workspace plus a doc lands, records both names, empties the draft', async () => {
     await drafts.write(ALICE, 'qa/WORKSPACE.md', ws('qa'), repo);
     await drafts.write(ALICE, 'qa/doc.md', 'How to release.\n', repo);
@@ -135,7 +135,7 @@ describe('settle — the golden path (SPEC §5)', () => {
   });
 });
 
-describe('settle — denial codes (SPEC §6)', () => {
+describe('settle — denial codes', () => {
   it('read_denied: staging into a workspace whose read scope is not held', async () => {
     await seed({ 'locked/WORKSPACE.md': ws('locked', 'read: secret\nwrite: open\n') });
     await drafts.write(ALICE, 'locked/doc.md', 'peek\n', repo);
@@ -224,6 +224,7 @@ describe('settle — denial codes (SPEC §6)', () => {
     const errors = await lintSettle(
       [{ rel: 'qa/extracted/reports/t1.md', content: 'x\n', boundary }],
       {
+        settler: 'user:root',
         settlerScopes: new Set(['qa-admin']),
         boundaries: [boundary],
         headRead: async () => null,
@@ -310,7 +311,7 @@ describe('settle — denial codes (SPEC §6)', () => {
   });
 });
 
-describe('settle — the race (SPEC §5, P2)', () => {
+describe('settle — the race', () => {
   it('the second writer gets fast_forward_required and nothing is lost', async () => {
     await seed({ 'shared/WORKSPACE.md': ws('shared') });
     const scopes = { [ALICE]: ['shared-admin'], [BOB]: ['shared-admin'] };

@@ -1,8 +1,13 @@
 // The engine's commands over HTTP — an RPC surface, bearer = demo user id.
+//
+// Routes: GET /files/<rel>, /list, /search?q=, /diff, /kinds, /asks, /runs,
+// /runs/<id>; PUT /files/<rel>; DELETE /files/<rel>; POST /dispatch, /resume,
+// /settle. Humans reach this surface through chat bots and machines reach it
+// directly, so a resume or a settle says which it is: `via: "machine"` in the body.
 
 import { Buffer } from 'node:buffer';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { EngineError, type Engine } from '@ace-ai/sdk';
+import { EngineError, type Engine, type ResumeOptions } from '@ace-ai/sdk';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const BEARER = /^Bearer\s+([a-z0-9-]{1,64})$/;
@@ -55,6 +60,10 @@ function envelopeOf(e: unknown): ErrorEnvelope {
     message: e instanceof Error ? e.message : String(e),
     hint: 'The request could not be served; check the path and body against the routes.',
   };
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
 }
 
 // `Authorization: Bearer <demo user id>` → `user:<id>`, or null.
@@ -135,6 +144,29 @@ async function handle(
     return;
   }
 
+  if (method === 'PUT' && path.startsWith('/files/')) {
+    const rel = decodeURIComponent(path.slice('/files/'.length));
+    const body = await readJsonBody(req);
+    const content = body['content'];
+    if (typeof content !== 'string') {
+      throw new EngineError(
+        'invalid_input',
+        'write needs a string `content`',
+        'PUT /files/<rel> with {"content":"..."} — the whole file.',
+      );
+    }
+    await engine.write(principal, rel, content);
+    sendJson(res, 200, { written: rel });
+    return;
+  }
+
+  if (method === 'DELETE' && path.startsWith('/files/')) {
+    const rel = decodeURIComponent(path.slice('/files/'.length));
+    await engine.delete(principal, rel);
+    sendJson(res, 200, { deleted: rel });
+    return;
+  }
+
   if (method === 'GET' && path === '/list') {
     sendJson(res, 200, { files: await engine.listFiles(principal) });
     return;
@@ -146,6 +178,49 @@ async function handle(
       throw new EngineError('invalid_input', 'search needs ?q=<query>', 'GET /search?q=release.');
     }
     sendJson(res, 200, { hits: await engine.search(principal, q) });
+    return;
+  }
+
+  if (method === 'GET' && path === '/diff') {
+    sendJson(res, 200, { files: await engine.draft(principal) });
+    return;
+  }
+
+  // The result object is the body either way; the status tells the kind of
+  // refusal apart without reading it: 409 the draft was reconciled onto a
+  // moved head, 422 the lint found something.
+  if (method === 'POST' && path === '/settle') {
+    const body = await readJsonBody(req);
+    const message = body['message'];
+    const workspaces = body['workspaces'];
+    const files = body['files'];
+    if (
+      typeof message !== 'string' ||
+      !isStringArray(workspaces) ||
+      (files !== undefined && !isStringArray(files))
+    ) {
+      throw new EngineError(
+        'invalid_input',
+        'settle needs a string `message`, a string[] `workspaces`, and optionally a string[] `files`',
+        'POST {"message":"...","workspaces":["qa"]}.',
+      );
+    }
+    const via = body['via'];
+    if (via !== undefined && via !== 'machine') {
+      throw new EngineError(
+        'invalid_input',
+        '`via` can only be "machine"',
+        'Omit `via` when a person is settling; send "machine" when an agent is.',
+      );
+    }
+    const result = await engine.settle({
+      principal,
+      workspaces,
+      message,
+      ...(via === undefined ? {} : { via: 'machine' as const }),
+      ...(files !== undefined ? { files } : {}),
+    });
+    sendJson(res, result.ok ? 200 : result.code === 'fast_forward_required' ? 409 : 422, result);
     return;
   }
 
@@ -178,7 +253,23 @@ async function handle(
         'POST {"askId":"...","answer":{...}}; the askId came with the waiting dispatch.',
       );
     }
-    sendJson(res, 200, await engine.resume(askId, body['answer'] ?? {}, principal));
+    // A bogus `via` is refused rather than read as human: the surface's
+    // declaration is what keeps a machine out of a human-only ask.
+    const via = body['via'];
+    if (via !== undefined && via !== 'machine') {
+      throw new EngineError(
+        'invalid_input',
+        '`via` can only be "machine"',
+        'Omit `via` when a person is answering; send "machine" when an agent is.',
+      );
+    }
+    const opts: ResumeOptions = via === undefined ? {} : { via: 'machine' };
+    sendJson(res, 200, await engine.resume(askId, body['answer'] ?? {}, principal, opts));
+    return;
+  }
+
+  if (method === 'GET' && path === '/asks') {
+    sendJson(res, 200, { asks: await engine.asks(principal) });
     return;
   }
 
@@ -196,7 +287,9 @@ async function handle(
   sendError(res, {
     code: 'invalid_input',
     message: `no route ${method} ${path}`,
-    hint: 'Routes: GET /files/<rel>, /list, /search?q=, /kinds, /runs, /runs/<id>; POST /dispatch, /resume.',
+    hint:
+      'Routes: GET /files/<rel>, /list, /search?q=, /diff, /kinds, /asks, /runs, /runs/<id>; ' +
+      'PUT /files/<rel>; DELETE /files/<rel>; POST /dispatch, /resume, /settle.',
   });
 }
 

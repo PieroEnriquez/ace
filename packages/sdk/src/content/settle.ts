@@ -1,5 +1,5 @@
 /**
- * Settle — the one gate between drafts and shared history (SPEC §5).
+ * Settle — the one gate between drafts and shared history.
  *
  * The flow: reconcile the draft to HEAD → select the staged set (the draft
  * entries inside the DECLARED workspaces; the rest stay untouched) → compute
@@ -30,6 +30,10 @@ export interface SettleInput {
   message: string;
   /** Attribution (who asked); default principal. */
   askedBy?: string;
+  /** `'machine'` is how a surface says what it is, not who is calling —
+   *  the same declaration resume takes. A delegation file is refused
+   *  through a machine surface: an agent may not hand itself the ask. */
+  via?: 'machine';
 }
 
 export interface SettleDeps {
@@ -134,6 +138,8 @@ export async function settle(input: SettleInput, deps: SettleDeps): Promise<Sett
   }));
 
   const ctx: LintCtx = {
+    settler: input.principal,
+    ...(input.via === undefined ? {} : { via: input.via }),
     settlerScopes: await deps.resolveScopes(input.principal),
     boundaries,
     headRead: (rel) => repo.readAt(head, rel),

@@ -1,12 +1,12 @@
 /**
- * Runs as JSON files (SPEC §15): events as JSONL per run
+ * Runs as JSON files: events as JSONL per run
  * (`<dir>/runs/<runId>.jsonl`), summaries in `<dir>/summaries.json`, asks —
  * with their answered/expired state — in `<dir>/asks.json`. Everything is on
  * disk, so a restarted process (or a second FileRunStore over the same dir)
  * sees every event, summary, and parked ask: the DURABILITY LAW's storage
  * half lives here.
  *
- * Concurrency contract (D20): ONE process per store directory. Exactly-once
+ * Concurrency contract: ONE process per store directory. Exactly-once
  * consume is an in-process mutex (a promise chain serializing every
  * read-modify-write) plus atomic tmp+rename persists — safe against
  * concurrent callers in this process and against torn files on crash, NOT

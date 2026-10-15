@@ -1,4 +1,4 @@
-// `ace init`: scaffold a repo by applying a seed (SPEC §14, §17).
+// `ace init`: scaffold a repo by applying a seed.
 
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
@@ -22,7 +22,7 @@ export function resolveSeedDir(arg: string, cwd: string = process.cwd()): string
   );
 }
 
-// The manifest's `users:` block, parsed without a YAML dependency (SPEC §14's shape only).
+// The manifest's `users:` block, parsed without a YAML dependency (the seed.yaml shape only).
 export function parseSeedUsers(manifest: string): SeedUser[] {
   const users: SeedUser[] = [];
   let inUsers = false;
@@ -96,7 +96,7 @@ export async function cmdInit(args: string[], as: string | undefined, io: Io): P
   await writeUsersFile(join(repoPath, '.state'), users);
   io.out(`wrote ${users.length} user(s) to ${usersFilePath(repoPath)}`);
 
-  // Applier: --as when given, else the first unrevoked user holding any scope (SPEC §14).
+  // Applier: --as when given, else the first unrevoked user holding any scope.
   const applier = as ?? users.find((u) => u.scopes.length > 0 && u.revoked !== true)?.id;
   if (applier === undefined) {
     throw new EngineError(

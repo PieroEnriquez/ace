@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { EngineError, type LintError } from '../src/index.js';
-import { parseWorkflowFile, lintWorkflowFile, type WorkflowFile } from '../src/runtime/workflow-file.js';
+import { EngineError, seedCatalog, type LintError, type ModelsBlock } from '../src/index.js';
+import {
+  parseWorkflowFile,
+  lintWorkflowFile,
+  type WorkflowFile,
+  type WorkflowLintCtx,
+} from '../src/runtime/workflow-file.js';
 import { findRefs, refIsValid, substitute, type TemplateBag } from '../src/runtime/template.js';
 
 const codes = (errors: LintError[]): string[] => errors.map((e) => e.code);
@@ -9,7 +14,7 @@ function parse(name: string, yaml: string) {
   return parseWorkflowFile(`qa/workflows/${name}.yaml`, yaml);
 }
 
-const SPEC_EXAMPLE = `
+const EXAMPLE_WORKFLOW = `
 name: release-approval
 description: Recommend, get a human yes, then release.
 scope: [qa]
@@ -20,6 +25,8 @@ inputs:
 steps:
   recommend:
     agent:
+      model: { class: execution }
+      effort: high
       prompt: >
         Read qa/release-policy.md and recommend a release amount
         for order \${{ inputs.orderId }}.
@@ -53,8 +60,8 @@ steps:
 `;
 
 describe('parseWorkflowFile', () => {
-  it('parses the SPEC §8 example into the expected structure', () => {
-    const { workflow, errors } = parse('release-approval', SPEC_EXAMPLE);
+  it('parses the reference release-approval example into the expected structure', () => {
+    const { workflow, errors } = parse('release-approval', EXAMPLE_WORKFLOW);
     expect(errors).toEqual([]);
     expect(workflow).not.toBeNull();
     const wf = workflow!;
@@ -69,6 +76,8 @@ describe('parseWorkflowFile', () => {
 
     expect(recommend!.kind).toBe('agent');
     if (recommend!.kind !== 'agent') throw new Error('unreachable');
+    expect(recommend!.model).toEqual({ class: 'execution' });
+    expect(recommend!.effort).toBe('high');
     expect(recommend!.tools).toEqual(['qa://order-lookup']);
     expect(recommend!.prompt).toContain('${{ inputs.orderId }}');
     expect(recommend!.output.type).toBe('json_schema');
@@ -229,6 +238,7 @@ scope: []
 steps:
   think:
     agent:
+      model: { class: execution }
       prompt: use \${{ inputs.ghost }}
       output: { type: json_schema, schema: {} }
   confirm:
@@ -292,8 +302,50 @@ steps:
   });
 });
 
+describe('parseWorkflowFile — the model selector', () => {
+  const agentWith = (model: string) => `name: wf
+description: d
+scope: []
+steps:
+  think:
+    agent:
+${model}
+      prompt: p
+      output: { type: json_schema, schema: {} }
+`;
+
+  it('a bare model literal is model_literal, naming the two forms to write instead', () => {
+    const { workflow, errors } = parse('wf', agentWith('      model: claude-sonnet-5-5'));
+    expect(workflow).toBeNull();
+    expect(codes(errors)).toEqual(['model_literal']);
+    expect(errors[0]!.message).toContain('{ class: <name> }');
+    expect(errors[0]!.message).toContain('pinned');
+  });
+
+  it('a missing model, a pin without a reason, and a stray key are workflow_invalid', () => {
+    expect(codes(parse('wf', agentWith('')).errors)).toEqual(['workflow_invalid']);
+    expect(codes(parse('wf', agentWith("      model: { pinned: 'anthropic:x' }")).errors)).toEqual(['workflow_invalid']);
+    expect(codes(parse('wf', agentWith('      model: { class: a, pinned: b, reason: c }')).errors)).toEqual(['workflow_invalid']);
+  });
+
+  it('max is not an effort an author may ask for', () => {
+    const { errors } = parse('wf', agentWith('      model: { class: a }\n      effort: max'));
+    expect(codes(errors)).toEqual(['workflow_invalid']);
+    expect(errors[0]!.message).toContain('effort');
+  });
+});
+
 describe('lintWorkflowFile', () => {
-  function workflowWith(agentTools: string[]): WorkflowFile {
+  const catalog = seedCatalog();
+  const MODELS: ModelsBlock = {
+    approved: ['anthropic:claude-sonnet-5-5', 'anthropic:claude-haiku-5-5'],
+    classes: {
+      execution: { require: { tools: true }, prefer: ['capability'], binding: 'follow-line' },
+      opus: { require: { line: 'opus' }, prefer: ['capability'], binding: 'approved' },
+    },
+  };
+
+  function workflowWith(agentTools: string[], model = '{ class: execution }'): WorkflowFile {
     const { workflow, errors } = parse(
       'wf',
       `name: wf
@@ -302,6 +354,7 @@ scope: [qa, admin]
 steps:
   think:
     agent:
+      model: ${model}
       prompt: p
       tools: [${agentTools.join(', ')}]
       output: { type: json_schema, schema: {} }
@@ -311,33 +364,54 @@ steps:
     return workflow!;
   }
 
-  it('flags declared scopes the settler does not hold (D28-1, cron or not)', () => {
-    const wf = workflowWith(['qa://lookup']);
-    const errors = lintWorkflowFile('qa/workflows/wf.yaml', wf, {
-      settlerScopes: new Set(['qa']),
-      workflowUris: new Set(),
+  const lint = (wf: WorkflowFile, over: Partial<WorkflowLintCtx> = {}) =>
+    lintWorkflowFile('qa/workflows/wf.yaml', wf, {
+      settlerScopes: new Set(['qa', 'admin']),
+      workflowUris: new Set(['qa://big-flow']),
+      models: MODELS,
+      catalog,
+      ...over,
     });
+
+  it('flags declared scopes the settler does not hold (cron or not)', () => {
+    const errors = lint(workflowWith(['qa://lookup']), { settlerScopes: new Set(['qa']) });
     expect(codes(errors)).toEqual(['workflow_scope_not_held']);
     expect(errors[0]!.message).toContain('admin');
   });
 
-  it('flags an agent tools entry that names a workflow kind (D28-4)', () => {
-    const wf = workflowWith(['qa://lookup', 'qa://big-flow']);
-    const errors = lintWorkflowFile('qa/workflows/wf.yaml', wf, {
-      settlerScopes: new Set(['qa', 'admin']),
-      workflowUris: new Set(['qa://big-flow']),
-    });
+  it('flags an agent tools entry that names a workflow kind', () => {
+    const errors = lint(workflowWith(['qa://lookup', 'qa://big-flow']));
     expect(codes(errors)).toEqual(['agent_tools_not_route']);
     expect(errors[0]!.message).toContain('qa://big-flow');
   });
 
   it('passes a clean workflow', () => {
-    const wf = workflowWith(['qa://lookup']);
-    const errors = lintWorkflowFile('qa/workflows/wf.yaml', wf, {
-      settlerScopes: new Set(['qa', 'admin']),
-      workflowUris: new Set(['qa://big-flow']),
+    expect(lint(workflowWith(['qa://lookup']))).toEqual([]);
+  });
+
+  it('a class the workspace does not declare is model_class_unknown; no models block at all, too', () => {
+    const wf = workflowWith([], '{ class: oracle }');
+    expect(codes(lint(wf))).toEqual(['model_class_unknown']);
+    expect(lint(wf)[0]!.message).toContain('execution, opus');
+    expect(codes(lint(wf, { models: undefined }))).toEqual(['model_class_unknown']);
+  });
+
+  it('a declared class nothing approved can satisfy is model_unresolvable, at settle time', () => {
+    const errors = lint(workflowWith([], '{ class: opus }'));
+    expect(codes(errors)).toEqual(['model_unresolvable']);
+    expect(errors[0]!.message).toContain('"opus"');
+  });
+
+  it('a pin outside the approved list is model_exceeds_workspace; an approved pin the catalog lacks is model_unknown', () => {
+    const outside = lint(workflowWith([], "{ pinned: 'anthropic:claude-opus-5-5', reason: best }"));
+    expect(codes(outside)).toEqual(['model_exceeds_workspace']);
+    expect(outside[0]!.message).toContain('never approved');
+
+    const unknown = lint(workflowWith([], "{ pinned: 'anthropic:claude-sonnet-9', reason: new }"), {
+      models: { ...MODELS, approved: [...MODELS.approved, 'anthropic:claude-sonnet-9'] },
     });
-    expect(errors).toEqual([]);
+    expect(codes(unknown)).toEqual(['model_unknown']);
+    expect(unknown[0]!.hint).toContain('ace models refresh');
   });
 });
 

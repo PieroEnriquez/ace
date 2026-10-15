@@ -1,5 +1,5 @@
 /**
- * Seeds (SPEC §14). A seed is a directory of ready-made content plus a
+ * Seeds. A seed is a directory of ready-made content plus a
  * `seed.yaml` manifest; applying one stages every file into the caller's
  * draft and settles them in ONE commit (`seed: <name>`) — the same gate as
  * any human edit, so a seed cannot smuggle in anything its applier couldn't
@@ -13,7 +13,7 @@
  * refused seed leaves no half-staged residue in the draft.
  *
  * The manifest's `users:` block is deliberately ignored here — only the
- * reference host's demo identity consumes it (SPEC §14).
+ * reference host's demo identity consumes it.
  */
 
 import { readdir, readFile } from 'node:fs/promises';
@@ -35,7 +35,7 @@ function seedInvalid(message: string): EngineError {
   return new EngineError(
     'seed_invalid',
     message,
-    'A seed directory carries a seed.yaml whose YAML declares name and description (SPEC §14).',
+    'A seed directory carries a seed.yaml whose YAML declares name and description.',
   );
 }
 

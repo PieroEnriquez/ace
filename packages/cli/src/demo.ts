@@ -76,7 +76,7 @@ function render(report: TestReport): string {
   return `# ${report.title}\n\nRun ${report.id}\n\n${report.body}\n`;
 }
 
-// The demo test-reports connector (SPEC §13): an in-memory report list, etags = sha1 of content.
+// The demo test-reports connector: an in-memory report list, etags = sha1 of content.
 export function testReportsConnector(reports: TestReport[] = DEFAULT_REPORTS): Connector {
   return {
     source: 'test-reports',

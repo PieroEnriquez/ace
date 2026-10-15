@@ -13,7 +13,7 @@ function* scopeSets(seed: number, count: number): Generator<Set<string>> {
   }
 }
 
-describe('the permission algebra (SPEC §9)', () => {
+describe('the permission algebra (intersection only, empty on unknown)', () => {
   it('intersection never grows: |a ∩ b| ≤ min(|a|, |b|), and every member is in both', () => {
     const sets = [...scopeSets(42, 40)];
     for (let i = 0; i + 1 < sets.length; i += 2) {

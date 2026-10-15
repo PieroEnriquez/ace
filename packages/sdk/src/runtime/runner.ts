@@ -1,5 +1,5 @@
 /**
- * Dispatch, runs, asks (SPEC §10–§11). The runner walks kinds to completion
+ * Dispatch, runs, asks. The runner walks kinds to completion
  * or to a parked ask, appending typed events as it goes; EVERY event append
  * also refreshes the run's summary row.
  *
@@ -9,13 +9,15 @@
  * `step.output` and `ask.answered` events; nothing is held in RAM between
  * dispatch and resume.
  *
- * Documented choices (flagged where the spec leaves room):
+ * Documented choices:
  *   - Failures BEFORE a run exists (bad principal, unknown kind, scope
- *     denied, invalid route input) return status 'failed' with a synthetic
- *     runId and append NO events. Resume-side validation failures
- *     (run_not_found, human_resume_only, scope_denied, invalid_input,
- *     already_answered) THROW instead — the run itself is untouched and the
- *     ask stays pending (except expiry, which transitions the run).
+ *     denied, invalid route input, workflow input missing a declared
+ *     input) return status 'failed' with a synthetic runId and append NO
+ *     events. Resume-side refusals (run_not_found, ask_expired,
+ *     already_answered, human_resume_only, scope_denied, invalid_input,
+ *     unknown_kind for a workflow un-settled since the park) THROW before
+ *     the answer is consumed — the run is untouched and the ask stays
+ *     pending (except expiry, which transitions the run).
  *   - Idempotency: the summary's `idempotencyKey` field stores
  *     `<key>:<sha256(canonical(input)).slice(0,16)>`, so "same kind + same
  *     key + same input" is one equality check over `list({ kind })`.
@@ -23,7 +25,7 @@
  *   - A tool throwing something that is not `{ code, message, hint }` is
  *     reported as code 'tool_shape' — the tool is broken, not the input.
  *   - A cancelled run's terminal error uses the synthetic result code
- *     'run_cancelled' (results carry plain-string codes; no §16 code fits).
+ *     'run_cancelled' (results carry plain-string codes; no engine error code fits).
  *   - A workflow's `done` output is the output/answer of the LAST step in
  *     topological order.
  */
@@ -42,6 +44,9 @@ import type {
   RunEventType,
   RunSummary,
 } from '../hosts.js';
+import type { Catalog } from '../models/catalog.js';
+import { clampEffort, resolveSelector, type ModelsBlock } from '../models/classes.js';
+import type { Delegation } from './delegation-file.js';
 import type { Kind, KindRegistry } from './registry.js';
 import { substitute, type TemplateBag } from './template.js';
 import type { ToolCtx } from './tool-runtime.js';
@@ -53,9 +58,21 @@ export interface RunnerDeps {
   resolveScopes: (principal: string) => Promise<ScopeSet>;
   /** Scope-gated file read for the built-in agent tool (wired by the engine). */
   readFile: (scopes: ScopeSet, rel: string) => Promise<string | null>;
+  /** The model catalog as it is on disk right now — read at every agent
+   *  step start, so a refresh takes effect without a restart. */
+  loadCatalog: () => Promise<Catalog>;
   askDefaultExpiryMs: number;
   now?: () => number; // injectable clock for expiry tests
 }
+
+/** `via: 'machine'` is how a surface says what it is, not who is calling. */
+export interface ResumeOptions {
+  via?: 'machine';
+}
+
+/** An inbox entry: the parked ask, plus whether a machine wearing the
+ *  caller may answer it under a delegation the caller settled. */
+export type InboxAsk = ParkedAsk & { delegated: boolean };
 
 export type DispatchResult =
   | { runId: string; status: 'done'; output: unknown }
@@ -114,8 +131,8 @@ function idempotencyComposite(key: string, input: unknown): string {
 }
 
 /**
- * A tiny structural JSON-schema check — enough for the spec's workflow
- * schemas: `type` (object/array/string/number/integer/boolean/null),
+ * A tiny structural JSON-schema check — enough for workflow inputs, ask
+ * and agent output schemas: `type` (object/array/string/number/integer/boolean/null),
  * `properties` + `required`, `enum` (strict equality on scalars), `items`.
  * NOT supported: anyOf/oneOf/allOf, additionalProperties, $ref,
  * pattern/format, numeric/length ranges — those keywords are ignored, so a
@@ -207,7 +224,7 @@ export class Runner {
     return new Date(this.nowMs()).toISOString();
   }
 
-  /** Caller authority (SPEC §9): fixedScopes verbatim when given; a user's
+  /** Caller authority: fixedScopes verbatim when given; a user's
    *  live lookup behind the revocation gate; empty for everything else.
    *  Every failure path is the empty set — no error grants anything. */
   private async callerScopes(principal: string, fixedScopes?: ScopeSet): Promise<ScopeSet> {
@@ -311,10 +328,27 @@ export class Runner {
       }
     }
 
-    const inputs =
-      typeof input === 'object' && input !== null && !Array.isArray(input)
-        ? (input as Record<string, unknown>)
-        : {};
+    // Every declared input is required; undeclared keys pass through (the
+    // validator has no additionalProperties), so a template can only ever
+    // read a value that was checked against its declared type.
+    const problems = validateAgainstSchema(
+      {
+        type: 'object',
+        properties: kind.workflow.inputs,
+        required: Object.keys(kind.workflow.inputs),
+      },
+      input,
+    );
+    if (problems.length > 0) {
+      return preRunFailure(
+        new EngineError(
+          'invalid_input',
+          `input for ${uri} does not match its declared inputs: ${problems.join('; ')}`,
+          "Match the workflow's inputs: block; no run was started.",
+        ),
+      );
+    }
+    const inputs = input as Record<string, unknown>; // `type: object` just held
     const summary = this.newSummary(uri, principal, composite);
     await this.append(summary, 'run.started', {
       kind: uri,
@@ -459,7 +493,7 @@ export class Runner {
         const output =
           step.kind === 'route'
             ? await this.runRouteStep(step, summary, bag, runScopes)
-            : await this.runAgentStep(step, summary, bag, runScopes);
+            : await this.runAgentStep(step, summary, bag, runScopes, kind.models);
         await this.append(summary, 'step.output', { step: step.name, output });
         bag.steps[step.name] = { output };
       } catch (e) {
@@ -503,14 +537,33 @@ export class Runner {
     return this.runTool(inner, parsed.data, summary, step.name);
   }
 
-  /** The model loop: fixed toolbox of route kinds plus the built-in
-   *  engine://read, capped at 8 turns, output schema-checked with ONE retry. */
+  /** The model loop: the step's selector resolved ONCE against the
+   *  workspace's classes and the catalog on disk (recorded, so the log
+   *  says what the step ran on), then a fixed toolbox of route kinds plus
+   *  the built-in engine://read, capped at 8 turns, output schema-checked
+   *  with ONE retry. Every turn of the step runs on the same model. */
   private async runAgentStep(
     step: Extract<WorkflowStep, { kind: 'agent' }>,
     summary: RunSummary,
     bag: TemplateBag,
     runScopes: ScopeSet,
+    models: ModelsBlock | undefined,
   ): Promise<unknown> {
+    const catalog = await this.deps.loadCatalog();
+    const resolved = resolveSelector(step.model, models, catalog);
+    const entry = catalog.entries.find((e) => e.id === resolved.model);
+    const asked = step.effort ?? resolved.effort;
+    const effort =
+      asked === undefined ? undefined : entry === undefined ? asked : clampEffort(asked, entry.effort);
+    await this.append(summary, 'agent.model_resolved', {
+      step: step.name,
+      selector: step.model,
+      model: resolved.model,
+      via: resolved.via,
+      ...(effort !== undefined ? { effort } : {}),
+      catalogAt: catalog.at,
+    });
+
     const toolbox = new Map<string, RouteKind>();
     for (const uri of step.tools) {
       const k = this.deps.registry.get(uri);
@@ -525,7 +578,7 @@ export class Runner {
         throw new EngineError(
           'agent_tools_not_route',
           `agent step ${step.name} lists workflow ${uri} in tools:`,
-          'List routes/tools only — an agent may never dispatch a workflow (D28-④).',
+          'List routes/tools only — an agent may never dispatch a workflow.',
         );
       }
       toolbox.set(uri, k);
@@ -553,6 +606,8 @@ export class Runner {
 
     for (let turn = 1; turn <= AGENT_TURN_CAP; turn++) {
       const modelTurn = await this.deps.hosts.model.complete({
+        model: resolved.model,
+        ...(effort !== undefined ? { effort } : {}),
         system: AGENT_SYSTEM,
         messages,
         tools,
@@ -561,6 +616,7 @@ export class Runner {
       await this.append(summary, 'agent.model_call', {
         step: step.name,
         turn,
+        model: resolved.model,
         kind: modelTurn.kind,
         ...(modelTurn.kind === 'tool_call' ? { uri: modelTurn.uri } : {}),
       });
@@ -606,7 +662,7 @@ export class Runner {
 
   /** One model tool call. A recoverable tool error is fed back to the model
    *  as the call result; calling a WORKFLOW kind fails the whole step —
-   *  no agent reaches another agent, even by guessing URIs (D28-④). */
+   *  no agent reaches another agent, even by guessing URIs. */
   private async runAgentToolCall(
     uri: string,
     input: unknown,
@@ -630,7 +686,7 @@ export class Runner {
         throw new EngineError(
           'agent_tools_not_route',
           `agent step ${env.step.name} called workflow ${uri}`,
-          'Agents may call routes/tools only — never a workflow (D28-④).',
+          'Agents may call routes/tools only — never a workflow.',
         );
       }
       return JSON.stringify({
@@ -659,7 +715,12 @@ export class Runner {
     }
   }
 
-  async resume(askId: string, answer: unknown, principal: string): Promise<DispatchResult> {
+  async resume(
+    askId: string,
+    answer: unknown,
+    principal: string,
+    opts?: ResumeOptions,
+  ): Promise<DispatchResult> {
     const store = this.deps.hosts.runs;
     const ask = await store.ask(askId);
     if (ask === null) {
@@ -678,7 +739,7 @@ export class Runner {
       );
     }
     if (summary.status !== 'waiting') {
-      // SPEC §11: the first valid answer wins and a SECOND one reports
+      // The first valid answer wins and a SECOND one reports
       // already_answered — even after the run finished. Only then do other
       // non-waiting states fall through to the generic refusal.
       if (summary.status === 'expired') {
@@ -706,6 +767,11 @@ export class Runner {
     // Expiry wins over everything — even a perfect answer arrives too late.
     if (this.nowMs() >= Date.parse(ask.expiresAt)) return this.expireAsk(ask, summary);
 
+    // Being human is necessary, never sufficient. A surface declares what
+    // it is the same way it declares who you are — an agent calling through
+    // MCP wears a user's name and is refused, unless that user settled a
+    // delegation naming this very step. A delegation never reaches a
+    // system principal: that check runs first and knows nothing of them.
     const p = parsePrincipal(principal);
     if (ask.humanOnly && p.kind !== 'user') {
       throw new EngineError(
@@ -713,6 +779,18 @@ export class Runner {
         `ask ${askId} accepts answers from humans only; ${principal} is not a user`,
         'Have a user: principal holding the answerScope answer it.',
       );
+    }
+    let delegation: Delegation | null = null;
+    if (ask.humanOnly && opts?.via === 'machine' && p.kind === 'user') {
+      delegation = this.deps.registry.delegationFor(p.id, summary.kind, ask.step, this.nowMs());
+      if (delegation === null) {
+        const workspace = summary.kind.slice(0, summary.kind.indexOf('://'));
+        throw new EngineError(
+          'human_resume_only',
+          `ask ${askId} accepts answers from humans only; this call came through a machine surface wearing ${principal}, who has not delegated step ${ask.step} of ${summary.kind}`,
+          `Have the user answer from a surface a person operates (CLI, chat), or settle ${workspace}/delegations/${p.id}.yaml naming this kind and step.`,
+        );
+      }
     }
     const scopes = await this.callerScopes(principal);
     if (!meets(scopes, ask.answerScope)) throw scopeDenied(`ask ${askId}`, ask.answerScope);
@@ -723,6 +801,15 @@ export class Runner {
         'invalid_input',
         `the answer does not match the ask's schema: ${problems.join('; ')}`,
         'Match the schema captured at park time; the ask is still waiting.',
+      );
+    }
+
+    // Checked before consume so a refusal never strands a consumed answer.
+    if (this.deps.registry.get(summary.kind) === null) {
+      throw new EngineError(
+        'unknown_kind',
+        `run ${ask.runId} belongs to ${summary.kind}, which is no longer settled`,
+        'Re-settle the workflow, then answer; the ask is still waiting.',
       );
     }
 
@@ -742,6 +829,8 @@ export class Runner {
       step: ask.step,
       answer,
       principal,
+      via: opts?.via ?? 'human',
+      ...(delegation === null ? {} : { delegation: delegation.path }),
     });
     return this.continueRun(ask.runId);
   }
@@ -822,7 +911,9 @@ export class Runner {
       const p = parsePrincipal(principal);
       const kind = this.deps.registry.get(summary.kind);
       const scopes = await this.callerScopes(principal);
-      if (p.kind !== 'user' || !meets(scopes, kind?.scope ?? [])) {
+      // An un-settled kind has no scopes to hold, so only the run's own
+      // principal is left.
+      if (p.kind !== 'user' || kind === null || !meets(scopes, kind.scope)) {
         throw new EngineError(
           'scope_denied',
           `${principal} may not cancel run ${runId}`,
@@ -857,6 +948,31 @@ export class Runner {
       count++;
     }
     return count;
+  }
+
+  /** The inbox: every live ask the caller holds the answerScope for,
+   *  soonest-expiring first. Not filtered on humanOnly — the inbox is for
+   *  humans; resume is where a machine surface gets refused — but each
+   *  entry says whether the caller has delegated it, so an agent reading
+   *  the inbox knows which ones it may answer. Cancel leaves the store's
+   *  ask row pending (RunStore has no withdraw), so the run's status is
+   *  what says whether an ask can still be answered. */
+  async asks(principal: string): Promise<InboxAsk[]> {
+    const p = parsePrincipal(principal);
+    const scopes = await this.callerScopes(principal);
+    const pending = await this.deps.hosts.runs.asks({ pending: true });
+    const live: InboxAsk[] = [];
+    for (const ask of pending) {
+      if (!meets(scopes, ask.answerScope) || this.nowMs() >= Date.parse(ask.expiresAt)) continue;
+      const run = await this.deps.hosts.runs.get(ask.runId);
+      if (run?.status !== 'waiting') continue;
+      const delegated =
+        ask.humanOnly &&
+        p.kind === 'user' &&
+        this.deps.registry.delegationFor(p.id, run.kind, ask.step, this.nowMs()) !== null;
+      live.push({ ...ask, delegated });
+    }
+    return live.sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
   }
 
   /** Visible = callable, always: the same meets() check as dispatch. */

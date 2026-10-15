@@ -19,7 +19,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-describe('paths (SPEC §2)', () => {
+describe('paths', () => {
   it('derives the engine-state locations from the repo path', () => {
     expect(stateRoot('/r')).toBe('/r/.state');
     expect(generatedRoot('/r')).toBe('/r/.generated');
@@ -36,7 +36,7 @@ describe('paths (SPEC §2)', () => {
   });
 });
 
-describe('ContentRepo.open (SPEC §2, D8)', () => {
+describe('ContentRepo.open', () => {
   it('initializes main with one empty root commit', async () => {
     const repo = await ContentRepo.open(dir);
     const head = await repo.headSha();
@@ -52,7 +52,7 @@ describe('ContentRepo.open (SPEC §2, D8)', () => {
   });
 });
 
-describe('ContentRepo.commit (SPEC §5, D8)', () => {
+describe('ContentRepo.commit', () => {
   it('lands a commit that readAt/listFiles see, and mirrors it to the working tree', async () => {
     const repo = await ContentRepo.open(dir);
     const parent = await repo.headSha();
@@ -172,7 +172,7 @@ describe('ContentRepo.commit (SPEC §5, D8)', () => {
   });
 });
 
-describe('ContentRepo.mergeFile (SPEC §4)', () => {
+describe('ContentRepo.mergeFile', () => {
   it('merges non-overlapping edits cleanly', async () => {
     const repo = await ContentRepo.open(dir);
     const base = 'one\ntwo\nthree\n';

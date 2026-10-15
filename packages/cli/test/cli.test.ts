@@ -1,4 +1,4 @@
-// The CLI's pure parts (SPEC §17): argv parsing, routing, diff renderer, seed users parser.
+// The CLI's pure parts: argv parsing, routing, diff renderer, seed users parser.
 
 import { describe, expect, it } from 'vitest';
 import { HELP, extractAs, renderAiProgress, run, takeValue, type Io } from '../src/commands/index.js';

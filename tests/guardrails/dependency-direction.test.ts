@@ -1,5 +1,5 @@
 /**
- * The boundary is real only if crossing it is a build failure (D15). Two
+ * The boundary is real only if crossing it is a build failure. Two
  * levels are enforced, both discovered by walking the trees instead of
  * being handed a file list:
  *
@@ -22,12 +22,13 @@ const ALLOWED_PACKAGES: Record<string, readonly string[]> = {
 };
 
 const SDK_SRC = join(ROOT, 'packages', 'sdk', 'src');
-type Zone = 'root' | 'content' | 'runtime' | 'adapters';
+type Zone = 'root' | 'models' | 'content' | 'runtime' | 'adapters';
 const ALLOWED_ZONES: Record<Zone, readonly Zone[]> = {
   root: ['root'],
-  content: ['root', 'content'],
-  runtime: ['root', 'content', 'runtime'],
-  adapters: ['root', 'adapters'],
+  models: ['root', 'models'],
+  content: ['root', 'models', 'content'],
+  runtime: ['root', 'models', 'content', 'runtime'],
+  adapters: ['root', 'models', 'adapters'],
 };
 const ASSEMBLY_POINTS = new Set(['engine.ts', 'index.ts']); // may import everything
 
@@ -41,7 +42,7 @@ function zoneOf(file: string): Zone {
   const dir = dirname(file);
   if (dir === SDK_SRC) return 'root';
   const sub = basename(dir);
-  if (sub === 'content' || sub === 'runtime' || sub === 'adapters') return sub;
+  if (sub === 'models' || sub === 'content' || sub === 'runtime' || sub === 'adapters') return sub;
   throw new Error(`unexpected sdk/src subdirectory for ${file} — extend the zone map`);
 }
 

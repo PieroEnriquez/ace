@@ -1,11 +1,22 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EngineError } from '../src/errors.js';
-import type { CallCtx, ModelTurn, ParkedAsk, RunEvent, RunSummary } from '../src/hosts.js';
+import type {
+  CallCtx,
+  ModelProvider,
+  ModelRequest,
+  ModelTurn,
+  ParkedAsk,
+  RunEvent,
+  RunSummary,
+} from '../src/hosts.js';
 import { FileIdentityHost, writeUsersFile } from '../src/adapters/identity-file.js';
 import { makeClientsHost, type ClientRows } from '../src/adapters/clients.js';
+import { AnthropicModel } from '../src/adapters/model-anthropic.js';
+import { OpenRouterModel } from '../src/adapters/model-openrouter.js';
+import { routeModels } from '../src/adapters/model-router.js';
 import { ScriptedModel } from '../src/adapters/model-scripted.js';
 import { FileRunStore } from '../src/adapters/runstore-files.js';
 
@@ -186,5 +197,225 @@ describe('ScriptedModel', () => {
     expect((second.output as { amount: number }).amount).toBe(100);
 
     await expect(model.complete(req)).rejects.toMatchObject({ code: 'invalid_input' });
+  });
+});
+
+// Live adapters over a stubbed fetch: the wire shape each one sends, and
+// what each one makes of the reply.
+const TOOL_URI = 'qa://approve-release';
+const REQ: ModelRequest = {
+  model: 'anthropic:claude-sonnet-5',
+  system: 'You are the release desk.',
+  messages: [
+    { role: 'user', content: 'Decide.' },
+    { role: 'assistant', content: '{"tool_call":{}}' },
+    { role: 'user', content: '{"uri":"engine://read","result":"ok"}' },
+  ],
+  tools: [{ uri: TOOL_URI, description: 'Approve a release.', inputSchema: { type: 'object' } }],
+  outputSchema: { type: 'object', properties: { recommendation: { type: 'string' } } },
+};
+
+const reply = (status: number, json: unknown): Response =>
+  new Response(JSON.stringify(json), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+
+function stubFetch(...replies: Response[]): ReturnType<typeof vi.fn> {
+  const fn = vi.fn();
+  for (const r of replies) fn.mockResolvedValueOnce(r);
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+
+function sentBody(fn: ReturnType<typeof vi.fn>, nth = 0): Record<string, unknown> {
+  const init = fn.mock.calls[nth]![1] as RequestInit;
+  return JSON.parse(init.body as string) as Record<string, unknown>;
+}
+
+function sentHeaders(fn: ReturnType<typeof vi.fn>, nth = 0): Record<string, string> {
+  return (fn.mock.calls[nth]![1] as RequestInit).headers as Record<string, string>;
+}
+
+const codeOf = async (p: Promise<unknown>): Promise<string> => {
+  try {
+    await p;
+  } catch (e) {
+    expect(e).toBeInstanceOf(EngineError);
+    return (e as EngineError).code;
+  }
+  throw new Error('expected a throw');
+};
+
+describe('AnthropicModel', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends /v1/messages with mapped tools, tool_choice, and the JSON suffix', async () => {
+    const fn = stubFetch(
+      reply(200, { content: [{ type: 'text', text: '{}' }] }),
+      reply(200, { content: [{ type: 'text', text: 'plain' }] }),
+    );
+    const model = new AnthropicModel({ apiKey: 'sk-ant' });
+    await model.complete({ ...REQ, effort: 'medium' });
+
+    expect(fn.mock.calls[0]![0]).toBe('https://api.anthropic.com/v1/messages');
+    expect(sentHeaders(fn)).toMatchObject({
+      'x-api-key': 'sk-ant',
+      'anthropic-version': expect.any(String),
+    });
+    const body = sentBody(fn);
+    expect(body['model']).toBe('claude-sonnet-5'); // the provider prefix never reaches the wire
+    expect(body['output_config']).toEqual({ effort: 'medium' });
+    expect(body['max_tokens']).toEqual(expect.any(Number));
+    expect(body['system']).toContain('You are the release desk.');
+    expect(body['system']).toContain(JSON.stringify(REQ.outputSchema));
+    expect(body['messages']).toEqual(REQ.messages);
+    expect(body['tools']).toEqual([
+      {
+        name: 'qa___approve-release',
+        description: 'Approve a release.',
+        input_schema: { type: 'object' },
+      },
+    ]);
+    expect(body['tool_choice']).toEqual({ type: 'auto', disable_parallel_tool_use: true });
+
+    await model.complete({ model: 'anthropic:claude-sonnet-5', system: 's', messages: [] });
+    const bare = sentBody(fn, 1);
+    expect(bare['tools']).toBeUndefined();
+    expect(bare['tool_choice']).toBeUndefined();
+    expect(bare['output_config']).toBeUndefined();
+    expect(bare['system']).toBe('s');
+
+    // An id from the other provider is a wiring bug, named before any fetch.
+    await expect(model.complete({ ...REQ, model: 'openrouter:openai/gpt-5' })).rejects.toMatchObject({
+      code: 'provider_not_configured',
+    });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('maps tool_use and text replies to turns; 401 is invalid_input, 500 model_call_failed', async () => {
+    stubFetch(
+      reply(200, {
+        content: [{ type: 'tool_use', name: 'qa___approve-release', input: { version: '1.4.0' } }],
+      }),
+      reply(200, { content: [{ type: 'text', text: '{"recommendation":"ship"}' }] }),
+      reply(401, { error: { message: 'invalid x-api-key' } }),
+      reply(500, { error: { message: 'overloaded' } }),
+    );
+    const model = new AnthropicModel({ apiKey: 'sk-ant' });
+
+    expect(await model.complete(REQ)).toEqual({
+      kind: 'tool_call',
+      uri: TOOL_URI,
+      input: { version: '1.4.0' },
+    });
+    expect(await model.complete(REQ)).toEqual({
+      kind: 'output',
+      output: { recommendation: 'ship' },
+    });
+    expect(await codeOf(model.complete(REQ))).toBe('invalid_input');
+    expect(await codeOf(model.complete(REQ))).toBe('model_call_failed');
+  });
+});
+
+describe('OpenRouterModel', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends chat/completions with function tools, a system message, and no response_format', async () => {
+    const fn = stubFetch(reply(200, { choices: [{ message: { content: '{}' } }] }));
+    const model = new OpenRouterModel({ apiKey: 'sk-or' });
+    await model.complete({ ...REQ, model: 'openrouter:anthropic/claude-sonnet-5', effort: 'low' });
+
+    expect(fn.mock.calls[0]![0]).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(sentHeaders(fn)).toMatchObject({ authorization: 'Bearer sk-or', 'x-title': 'ace' });
+    const body = sentBody(fn);
+    expect(body['model']).toBe('anthropic/claude-sonnet-5');
+    expect(body['reasoning']).toEqual({ effort: 'low' });
+    expect(body['response_format']).toBeUndefined();
+    expect(body['tools']).toEqual([
+      {
+        type: 'function',
+        function: {
+          name: 'qa___approve-release',
+          description: 'Approve a release.',
+          parameters: { type: 'object' },
+        },
+      },
+    ]);
+    const messages = body['messages'] as { role: string; content: string }[];
+    expect(messages[0]!.role).toBe('system');
+    expect(messages[0]!.content).toContain('You are the release desk.');
+    expect(messages[0]!.content).toContain(JSON.stringify(REQ.outputSchema));
+    expect(messages.slice(1)).toEqual(REQ.messages);
+  });
+
+  it('maps tool_calls and content to turns; 400 is invalid_input, 503 model_call_failed', async () => {
+    stubFetch(
+      reply(200, {
+        choices: [
+          {
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  type: 'function',
+                  function: { name: 'qa___approve-release', arguments: '{"version":"1.4.0"}' },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      reply(200, { choices: [{ message: { content: '{"recommendation":"ship"}' } }] }),
+      reply(400, { error: { message: 'no such model' } }),
+      reply(503, { error: { message: 'upstream unavailable' } }),
+    );
+    const model = new OpenRouterModel({ apiKey: 'sk-or' });
+    const req: ModelRequest = { ...REQ, model: 'openrouter:anthropic/claude-sonnet-5' };
+
+    expect(await model.complete(req)).toEqual({
+      kind: 'tool_call',
+      uri: TOOL_URI,
+      input: { version: '1.4.0' },
+    });
+    expect(await model.complete(req)).toEqual({
+      kind: 'output',
+      output: { recommendation: 'ship' },
+    });
+    expect(await codeOf(model.complete(req))).toBe('invalid_input');
+    expect(await codeOf(model.complete(req))).toBe('model_call_failed');
+  });
+});
+
+describe('routeModels', () => {
+  const echo = (name: string): ModelProvider => ({
+    async complete(req) {
+      return { kind: 'output', output: `${name} served ${req.model}` };
+    },
+  });
+
+  it('the provider prefix picks the adapter; a missing one is provider_not_configured naming the key to export', async () => {
+    const router = routeModels({ anthropic: echo('anthropic') });
+    expect(await router.complete({ ...REQ, model: 'anthropic:claude-sonnet-5' })).toEqual({
+      kind: 'output',
+      output: 'anthropic served anthropic:claude-sonnet-5',
+    });
+
+    let err: EngineError | undefined;
+    try {
+      await router.complete({ ...REQ, model: 'openrouter:x-ai/grok-4.7' });
+    } catch (e) {
+      err = e as EngineError;
+    }
+    expect(err).toBeInstanceOf(EngineError);
+    expect(err!.code).toBe('provider_not_configured');
+    expect(err!.message).toContain('configured: anthropic');
+    expect(err!.hint).toContain('OPENROUTER_API_KEY');
+
+    expect(await codeOf(router.complete({ ...REQ, model: 'claude-sonnet-5' }))).toBe('provider_not_configured');
   });
 });

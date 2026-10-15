@@ -1,5 +1,5 @@
 /**
- * Workspace boundaries (SPEC §2, §3). A workspace is a directory with a
+ * Workspace boundaries. A workspace is a directory with a
  * WORKSPACE.md at its root; a file belongs to the NEAREST boundary above it,
  * and workspace names (directory leaf names) are unique across the whole
  * repo — they are the addressing scheme for kinds (`<workspace>://<name>`).

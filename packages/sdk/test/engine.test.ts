@@ -1,5 +1,5 @@
 /**
- * The engine assembly, end to end (SPEC §10 reload, §12–§14, §15): boot
+ * The engine assembly, end to end: boot
  * contract, settle → reload → dispatch without a restart, the tool-scope
  * ceiling at both gates, read-gated visibility, connector sync as a run,
  * and seeds. Hosts are stubs: a Map-backed RunStore, a scripted model, a
@@ -121,6 +121,27 @@ steps:
       orderId: \${{ inputs.orderId }}
 `;
 
+const WF_SIGNOFF = `name: signoff
+description: A human says yes, then the release tool runs.
+scope: [qa]
+inputs:
+  orderId: { type: string }
+steps:
+  approve:
+    ask:
+      humanOnly: true
+      schema:
+        type: object
+        properties:
+          decision: { enum: [approve, reject] }
+        required: [decision]
+  execute:
+    route: qa://release
+    with:
+      orderId: \${{ inputs.orderId }}
+    depends: [approve]
+`;
+
 function lintCodes(result: SettleResult): string[] {
   if (result.ok || result.code !== 'lint_failed') {
     throw new Error(`expected lint_failed, got ${JSON.stringify(result)}`);
@@ -151,7 +172,7 @@ async function create(users: Record<string, string[]>, extra: Partial<Parameters
   return engine;
 }
 
-describe('Engine.create (SPEC §15)', () => {
+describe('Engine.create', () => {
   it('refuses missing hosts, naming EACH absent one', async () => {
     const partial = { identity: makeHosts({}).identity, clients: makeHosts({}).clients };
     const err = await Engine.create({ repoPath: dir, hosts: partial as unknown as Hosts })
@@ -165,7 +186,7 @@ describe('Engine.create (SPEC §15)', () => {
   });
 });
 
-describe('settle → reload → dispatch (SPEC §10)', () => {
+describe('settle → reload → dispatch', () => {
   it('a settled tool and workflow register as kinds and dispatch without a restart', async () => {
     const e = await create({ alice: ['qa', 'qa-admin'] });
     await e.write(ALICE, 'qa/WORKSPACE.md', ws('qa'));
@@ -214,7 +235,7 @@ describe('settle → reload → dispatch (SPEC §10)', () => {
     expect((await e.list(ALICE)).map((k) => k.uri)).not.toContain('qa://overreach');
   });
 
-  it('settling a workflow whose scopes the settler does not hold is refused (D28-①)', async () => {
+  it('settling a workflow whose scopes the settler does not hold is refused', async () => {
     const e = await create({ alice: ['qa', 'qa-admin'] });
     await e.write(ALICE, 'qa/WORKSPACE.md', ws('qa'));
     expect((await e.settle({ principal: ALICE, workspaces: ['qa'], message: 'genesis' })).ok).toBe(true);
@@ -229,7 +250,94 @@ describe('settle → reload → dispatch (SPEC §10)', () => {
   });
 });
 
-describe('read gates (SPEC §3, §9)', () => {
+describe('asks', () => {
+  async function parkSignoff(): Promise<{ e: Engine; askId: string; runId: string }> {
+    const e = await create({ alice: ['qa', 'qa-admin'], bob: [] });
+    await e.write(ALICE, 'qa/WORKSPACE.md', ws('qa'));
+    await e.write(ALICE, 'qa/tools/release.ts', TOOL_RELEASE);
+    await e.write(ALICE, 'qa/workflows/signoff.yaml', WF_SIGNOFF);
+    expect((await e.settle({ principal: ALICE, workspaces: ['qa'], message: 'genesis' })).ok).toBe(true);
+    const parked = await e.dispatch('qa://signoff', { orderId: 'o-1' }, ALICE);
+    if (parked.status !== 'waiting') throw new Error(`expected waiting, got ${parked.status}`);
+    return { e, askId: parked.ask.askId, runId: parked.runId };
+  }
+
+  it('a machine surface wearing the right user is refused; the same user from a human surface succeeds', async () => {
+    const { e, askId, runId } = await parkSignoff();
+    const refused = await e
+      .resume(askId, { decision: 'approve' }, ALICE, { via: 'machine' })
+      .then(() => null)
+      .catch((err: unknown) => err as EngineError);
+    expect(refused?.code).toBe('human_resume_only');
+    expect(refused?.message).toContain('machine surface');
+    expect(refused?.hint).toContain('CLI');
+    // the ask is untouched: still in alice's inbox, the run still waiting
+    expect((await e.asks(ALICE)).map((a) => a.askId)).toEqual([askId]);
+    expect((await e.runs({ status: 'waiting' })).map((r) => r.runId)).toEqual([runId]);
+
+    const done = await e.resume(askId, { decision: 'approve' }, ALICE);
+    expect(done).toMatchObject({ runId, status: 'done', output: { released: true } });
+  });
+
+  it('the inbox shows the holder exactly the parked ask, a user without the scope nothing, and empties on answer', async () => {
+    const { e, askId } = await parkSignoff();
+    expect((await e.asks(ALICE)).map((a) => a.askId)).toEqual([askId]);
+    expect(await e.asks('user:bob')).toEqual([]);
+
+    await e.resume(askId, { decision: 'approve' }, ALICE);
+    expect(await e.asks(ALICE)).toEqual([]);
+    expect(await e.asks('user:bob')).toEqual([]);
+  });
+});
+
+describe('workflow inputs', () => {
+  it('a dispatch missing a declared input fails before any event exists', async () => {
+    const e = await create({ alice: ['qa', 'qa-admin'] });
+    await e.write(ALICE, 'qa/WORKSPACE.md', ws('qa'));
+    await e.write(ALICE, 'qa/tools/release.ts', TOOL_RELEASE);
+    await e.write(ALICE, 'qa/workflows/release-approval.yaml', WF_APPROVAL);
+    expect((await e.settle({ principal: ALICE, workspaces: ['qa'], message: 'genesis' })).ok).toBe(true);
+
+    const result = await e.dispatch('qa://release-approval', {}, ALICE);
+    expect(result.status).toBe('failed');
+    if (result.status !== 'failed') throw new Error('unreachable');
+    expect(result.error.code).toBe('invalid_input');
+    expect(result.error.message).toContain('$.orderId: required');
+    // the store never heard of the run: no events, no summary row
+    expect(await e.runEvents(result.runId)).toEqual([]);
+    expect(await e.runs()).toEqual([]);
+  });
+});
+
+describe('draft', () => {
+  it('lists a new file and an edit beside their HEAD content, and is empty after settle', async () => {
+    const e = await create({ alice: ['qa', 'qa-admin'] });
+    await e.write(ALICE, 'qa/WORKSPACE.md', ws('qa'));
+    await e.write(ALICE, 'qa/guide.md', 'Release guide, first cut.\n');
+    expect((await e.settle({ principal: ALICE, workspaces: ['qa'], message: 'genesis' })).ok).toBe(true);
+    expect(await e.draft(ALICE)).toEqual([]);
+
+    await e.write(ALICE, 'qa/notes.md', 'Fresh notes.\n');
+    await e.write(ALICE, 'qa/guide.md', 'Release guide, second cut.\n');
+    expect(await e.draft(ALICE)).toEqual([
+      {
+        rel: 'qa/guide.md',
+        shared: 'Release guide, first cut.\n',
+        content: 'Release guide, second cut.\n',
+        conflicted: false,
+      },
+      { rel: 'qa/notes.md', shared: null, content: 'Fresh notes.\n', conflicted: false },
+    ]);
+    // another principal's draft is their own
+    expect(await e.draft('user:bob')).toEqual([]);
+
+    expect((await e.settle({ principal: ALICE, workspaces: ['qa'], message: 'edits' })).ok).toBe(true);
+    expect(await e.draft(ALICE)).toEqual([]);
+    expect(await e.read(ALICE, 'qa/guide.md')).toBe('Release guide, second cut.\n');
+  });
+});
+
+describe('read gates', () => {
   it('read/listFiles/search hide an unreadable workspace entirely', async () => {
     const repo = await ContentRepo.open(dir);
     await repo.commit({
@@ -257,7 +365,7 @@ describe('read gates (SPEC §3, §9)', () => {
   });
 });
 
-describe('sync (SPEC §13)', () => {
+describe('sync', () => {
   const EXTRACTIONS = `extractions:
   - source: reports
     targets: ["tickets"]
@@ -322,7 +430,7 @@ describe('sync (SPEC §13)', () => {
   });
 });
 
-describe('seeds (SPEC §14)', () => {
+describe('seeds', () => {
   it('applies once with a sha, re-applies as already_applied, and the content registers', async () => {
     const seedDir = await mkdtemp(join(tmpdir(), 'ace-seed-'));
     try {

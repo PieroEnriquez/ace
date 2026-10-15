@@ -6,6 +6,7 @@ inputs:
 steps:
   assess:
     agent:
+      model: { class: execution }
       prompt: >
         Use your read tool to read qa/release-policy.md, and weigh the latest
         synced test report under qa/extracted/test-reports/ if one is

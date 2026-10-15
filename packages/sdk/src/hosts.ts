@@ -1,14 +1,16 @@
 /**
- * The whole socket (SPEC §15): the four interfaces an embedding app
- * implements, plus optional connectors (§13). FROZEN CONTRACTS — every
+ * The whole socket: the four interfaces an embedding app
+ * implements, plus optional connectors. FROZEN CONTRACTS — every
  * module in every package builds against these shapes; changing them is a
- * spec conversation, not a refactor.
+ * design decision, not a refactor.
  *
- * One deliberate extension over the spec's minimal RunStore: the engine
- * must re-read a parked ask to validate an answer (schema, answerScope,
- * humanOnly, expiry), so the store exposes `ask()` and `asks()`. Flagged
- * for a spec amendment.
+ * One deliberate extension over the minimal RunStore (append/read/list/
+ * put/get/park/consume): the engine must re-read a parked ask to validate
+ * an answer (schema, answerScope, humanOnly, expiry), so the store exposes
+ * `ask()` and `asks()`.
  */
+
+import type { EffortLevel } from './providers.js';
 
 export interface IdentityHost {
   /** Scopes for `user:<id>`. Unknown user → empty set, never a throw. */
@@ -47,6 +49,12 @@ export interface ModelToolDef {
   inputSchema: object;
 }
 export interface ModelRequest {
+  /** `<provider>:<id>`, resolved by the engine from the step's selector and
+   *  the workspace's model classes. A provider the host cannot serve is
+   *  `provider_not_configured`, never a substitution. */
+  model: string;
+  /** Already clamped to the levels the catalog says the model accepts. */
+  effort?: EffortLevel;
   system: string;
   messages: ModelMsg[];
   tools?: ModelToolDef[];
@@ -85,6 +93,7 @@ export type RunEventType =
   | 'step.started'
   | 'step.output'
   | 'step.failed'
+  | 'agent.model_resolved'
   | 'agent.model_call'
   | 'client.call'
   | 'tool.log'
@@ -118,7 +127,7 @@ export interface ParkedAsk {
   step: string;
   /** JSON Schema the answer must match, captured at park time. */
   schema: object;
-  /** Scopes the answerer must hold (D28-②). */
+  /** Scopes the answerer must hold. */
   answerScope: string[];
   humanOnly: boolean;
   expiresAt: string; // ISO
@@ -169,8 +178,8 @@ export interface EngineOptions {
   syncEveryMs?: number;
   /** Default ask expiry; default 24h. */
   askDefaultExpiryMs?: number;
-  /** Expired-ask sweep interval — the janitor behind SPEC §11's "runs list
-   *  never fills with zombies"; default 60s. 0 disables the timer (expiry
+  /** Expired-ask sweep interval — the janitor that keeps `runs list` free
+   *  of zombies; default 60s. 0 disables the timer (expiry
    *  still resolves on touch). */
   askSweepMs?: number;
 }

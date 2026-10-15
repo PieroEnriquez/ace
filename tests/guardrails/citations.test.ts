@@ -1,5 +1,5 @@
 /**
- * Every repo-relative path cited in prose or comments exists (D15). A dead
+ * Every repo-relative path cited in prose or comments exists. A dead
  * citation is the first thing a stranger trusts, and they have nobody to
  * ask — so the set of dead citations is pinned at zero from the first
  * commit and may never grow.

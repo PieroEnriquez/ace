@@ -79,12 +79,61 @@ export { defineTool, type ToolDefinition, type ToolCtx } from './runtime/tool-ru
 export { extractToolManifest, type ToolManifest } from './runtime/static-extract.js';
 export { compileTool, type CompileOpts } from './runtime/tool-compile.js';
 export { KindRegistry, type Kind } from './runtime/registry.js';
-export { Runner, type RunnerDeps, type DispatchResult } from './runtime/runner.js';
+export {
+  Runner,
+  type RunnerDeps,
+  type DispatchResult,
+  type ResumeOptions,
+  type InboxAsk,
+} from './runtime/runner.js';
 export { loadKinds } from './runtime/reload.js';
+export {
+  parseDelegationFile,
+  lintDelegationFile,
+  type Delegation,
+  type DelegationLintCtx,
+} from './runtime/delegation-file.js';
 export { Scheduler } from './runtime/scheduler.js';
 export { runSync } from './runtime/sync.js';
 export { applySeed } from './runtime/seeds.js';
-export { Engine } from './engine.js';
+export { Engine, type DraftFile, type ModelsReport, type RefreshCatalogResult } from './engine.js';
+
+export {
+  EFFORT_LEVELS,
+  PROVIDERS,
+  splitModelId,
+  type EffortLevel,
+  type Provider,
+} from './providers.js';
+export {
+  seedCatalog,
+  loadCatalog,
+  saveCatalog,
+  fetchAnthropicModels,
+  fetchOpenRouterModels,
+  openRouterTwin,
+  mergeCatalog,
+  type Catalog,
+  type CatalogEntry,
+  type FetchLike,
+} from './models/catalog.js';
+export {
+  parseModelsBlock,
+  parseModelSelector,
+  parseContextFloor,
+  resolveClass,
+  resolveSelector,
+  clampEffort,
+  diffResolutions,
+  PREFER_KEYS,
+  type ModelsBlock,
+  type ModelClass,
+  type ModelRequire,
+  type ModelSelector,
+  type PreferKey,
+  type ResolvedModel,
+  type ResolutionChange,
+} from './models/classes.js';
 
 export {
   FileIdentityHost,
@@ -103,8 +152,10 @@ export {
   toolNameMap,
   jsonOnlySuffix,
   textToOutput,
+  stripProvider,
   type AnthropicModelOptions,
 } from './adapters/model-anthropic.js';
-export { OpenAIModel, type OpenAIModelOptions } from './adapters/model-openai.js';
+export { OpenRouterModel, type OpenRouterModelOptions } from './adapters/model-openrouter.js';
+export { routeModels } from './adapters/model-router.js';
 export { ScriptedModel } from './adapters/model-scripted.js';
 export { FileRunStore } from './adapters/runstore-files.js';

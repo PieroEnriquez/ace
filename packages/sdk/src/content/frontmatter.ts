@@ -1,5 +1,5 @@
 /**
- * WORKSPACE.md frontmatter (SPEC §3). The YAML block between the leading
+ * WORKSPACE.md frontmatter. The YAML block between the leading
  * '---' fences is the workspace's access contract; everything below it is
  * prose for humans and AI.
  *
@@ -10,6 +10,7 @@
 
 import { parse as parseYaml } from 'yaml';
 import type { LintError } from '../errors.js';
+import { parseModelsBlock, type ModelsBlock } from '../models/classes.js';
 
 export interface ExtractionDecl {
   source: string;
@@ -25,6 +26,9 @@ export interface WorkspaceContract {
   read?: string;
   write?: string;
   extractions?: ExtractionDecl[];
+  /** Which models this workspace's workflows may run, and in what order of
+   *  preference. Part of the contract: changing it takes the admin scope. */
+  models?: ModelsBlock;
 }
 
 const MAX_DESCRIPTION_CHARS = 200;
@@ -172,6 +176,16 @@ export function parseWorkspaceMd(
     }
   }
 
+  let models: ModelsBlock | undefined;
+  if (fm['models'] !== undefined) {
+    const { block, problems } = parseModelsBlock(fm['models']);
+    for (const problem of problems) {
+      errors.push(invalid(rel, problem,
+        'Write models: { approved: [<provider>:<id>, ...], classes: { <name>: { require?, prefer, binding } } }.'));
+    }
+    if (block !== null) models = block;
+  }
+
   if (errors.length > 0) return { contract: null, errors };
 
   const contract: WorkspaceContract = {
@@ -182,5 +196,6 @@ export function parseWorkspaceMd(
   if (typeof fm['read'] === 'string') contract.read = fm['read'];
   if (typeof fm['write'] === 'string') contract.write = fm['write'];
   if (extractions !== undefined) contract.extractions = extractions;
+  if (models !== undefined) contract.models = models;
   return { contract, errors };
 }

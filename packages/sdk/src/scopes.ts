@@ -1,5 +1,5 @@
 /**
- * The permission algebra (SPEC §9). Scopes are flat strings the app defines;
+ * The permission algebra. Scopes are flat strings the app defines;
  * this module owns the three rules the whole system leans on:
  *
  *   1. combining authority only ever intersects — there is no union operator

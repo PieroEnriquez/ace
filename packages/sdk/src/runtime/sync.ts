@@ -1,5 +1,5 @@
 /**
- * Connector sync (SPEC §13). Sync is a run: it executes as `system:sync`,
+ * Connector sync. Sync is a run: it executes as `system:sync`,
  * appears in the run list, and its event log says exactly what changed —
  * one `sync.applied` event per (source, target).
  *

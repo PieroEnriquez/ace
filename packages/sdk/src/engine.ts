@@ -1,5 +1,5 @@
 /**
- * The engine facade (SPEC §15): one object per content repo wiring the git
+ * The engine facade: one object per content repo wiring the git
  * plane, drafts, overlay reads, the kind registry, the runner, schedules,
  * connector sync, and seeds behind the boot contract
  * `Engine.create({ repoPath, hosts, connectors? })`.
@@ -10,7 +10,7 @@
  *     file, never an error;
  *   - writes and deletes stage into the principal's PRIVATE draft with no
  *     scope gate at all — nothing drafted is shared, and settle is the one
- *     boundary where write/admin authority is enforced (SPEC §4–§5);
+ *     boundary where write/admin authority is enforced;
  *   - search is a plain case-insensitive substring scan in JS over the
  *     principal's readable overlay view — deliberately not ripgrep, so the
  *     draft-over-shared-over-generated layering and the read gates apply to
@@ -33,24 +33,46 @@ import { Overlay } from './content/overlay.js';
 import { stateRoot } from './content/paths.js';
 import { settle, type SettleInput, type SettleResult } from './content/settle.js';
 import { EngineError, type LintError } from './errors.js';
+import {
+  fetchAnthropicModels,
+  fetchOpenRouterModels,
+  loadCatalog,
+  mergeCatalog,
+  saveCatalog,
+  type Catalog,
+  type CatalogEntry,
+  type FetchLike,
+} from './models/catalog.js';
+import { diffResolutions, resolveClass, type ResolutionChange } from './models/classes.js';
+import type { Provider } from './providers.js';
 import { parsePrincipal } from './principal.js';
 import { EMPTY_SCOPES, type ScopeSet } from './scopes.js';
 import type { EngineOptions, Hosts, RunEvent, RunFilter, RunSummary } from './hosts.js';
 import { KindRegistry } from './runtime/registry.js';
 import { Runner } from './runtime/runner.js';
-import { loadKinds, toolScopeExceedsError, workspaceGrantCeiling } from './runtime/reload.js';
+import {
+  DELEGATION_REL,
+  TOOL_REL,
+  WORKFLOW_REL,
+  loadKinds,
+  toolScopeExceedsError,
+  workspaceGrantCeiling,
+} from './runtime/reload.js';
+import { lintDelegationFile, parseDelegationFile } from './runtime/delegation-file.js';
 import { Scheduler } from './runtime/scheduler.js';
 import { runSync, type SyncResult } from './runtime/sync.js';
 import { applySeed, type ApplySeedResult } from './runtime/seeds.js';
 import { extractToolManifest } from './runtime/static-extract.js';
-import { lintWorkflowFile, parseWorkflowFile } from './runtime/workflow-file.js';
+import { lintWorkflowFile, parseWorkflowFile, type WorkflowFile } from './runtime/workflow-file.js';
 
 /** Agent reads carry the run's SCOPES, not a person — they see shared and
  *  synced content through the read gates, never anyone's private draft. */
 const AGENT_READ_PRINCIPAL = 'system:engine';
 
-const TOOL_REL = /^tools\/[^/]+\.ts$/;
-const WORKFLOW_REL = /^workflows\/[^/]+\.ya?ml$/;
+
+function summarize(catalog: Catalog): ModelsReport['catalog'] {
+  return { at: catalog.at, origin: catalog.origin, entries: catalog.entries.length };
+}
 
 /** The built runtime sits at runtime/tool-runtime.js beside this module; tests
  *  running straight from src resolve the .ts sibling via the same URL trick
@@ -60,11 +82,38 @@ function resolveToolModulePath(): string {
   return existsSync(js) ? js : fileURLToPath(new URL('./runtime/tool-runtime.ts', import.meta.url));
 }
 
+/** One drafted path beside what HEAD holds for it: `shared` is null for a
+ *  file HEAD lacks, `content` is null for a pending deletion. */
+export interface DraftFile {
+  rel: string;
+  shared: string | null;
+  content: string | null;
+  conflicted: boolean;
+}
+
+/** Every workspace's model policy resolved against the catalog on disk. */
+export interface ModelsReport {
+  catalog: { at: string; origin: Catalog['origin']; entries: number };
+  workspaces: {
+    name: string;
+    approved: string[];
+    classes: { name: string; model: string | null; error?: string }[];
+  }[];
+}
+
+export interface RefreshCatalogResult {
+  catalog: ModelsReport['catalog'];
+  /** Providers not fetched this time (no key), whose slice was kept as it was. */
+  skipped: Provider[];
+  changes: ResolutionChange[];
+}
+
 export class Engine {
   readonly repoPath: string;
   readonly dispatch: Runner['dispatch'];
   readonly resume: Runner['resume'];
   readonly cancel: Runner['cancel'];
+  readonly asks: Runner['asks'];
 
   private readonly hosts: Hosts;
   private readonly connectors: NonNullable<EngineOptions['connectors']>;
@@ -77,6 +126,8 @@ export class Engine {
   private readonly scheduler: Scheduler;
   private readonly cacheDir: string;
   private readonly toolModulePath: string;
+  /** Host state, never committed: the seed snapshot until a refresh writes it. */
+  private readonly catalogPath: string;
   private boundaries: Boundary[] = [];
   private syncTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
@@ -91,17 +142,20 @@ export class Engine {
     this.overlay = new Overlay(repo.path, repo, this.drafts);
     this.cacheDir = join(stateRoot(repo.path), 'tools-cache');
     this.toolModulePath = resolveToolModulePath();
+    this.catalogPath = join(stateRoot(repo.path), 'models', 'catalog.json');
     this.runner = new Runner({
       registry: this.registry,
       hosts: this.hosts,
       resolveScopes: this.resolveScopes,
       readFile: (scopes, rel) => this.gatedRead(AGENT_READ_PRINCIPAL, rel, scopes),
+      loadCatalog: () => loadCatalog(this.catalogPath),
       askDefaultExpiryMs: opts.askDefaultExpiryMs ?? DEFAULT_ASK_EXPIRY_MS,
     });
     this.scheduler = new Scheduler(this.runner, this.registry);
     this.dispatch = this.runner.dispatch.bind(this.runner);
     this.resume = this.runner.resume.bind(this.runner);
     this.cancel = this.runner.cancel.bind(this.runner);
+    this.asks = this.runner.asks.bind(this.runner);
 
     const every = opts.syncEveryMs ?? DEFAULT_SYNC_EVERY_MS;
     if (every > 0) {
@@ -111,7 +165,7 @@ export class Engine {
       this.syncTimer.unref();
     }
 
-    // The expiry janitor (SPEC §11): expiry also resolves on touch, but the
+    // The expiry janitor: expiry also resolves on touch, but the
     // sweep is what keeps `runs list` free of zombies nobody ever touches.
     const sweepEvery = opts.askSweepMs ?? DEFAULT_ASK_SWEEP_MS;
     if (sweepEvery > 0) {
@@ -136,7 +190,7 @@ export class Engine {
       throw new EngineError(
         'host_missing',
         `missing host${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}`,
-        'Engine.create needs all four hosts — identity, clients, model, runs (SPEC §15).',
+        'Engine.create needs all four hosts — identity, clients, model, runs.',
       );
     }
     const repo = await ContentRepo.open(opts.repoPath);
@@ -145,7 +199,7 @@ export class Engine {
     return engine;
   }
 
-  /** SPEC §9: user scopes are a live lookup behind the revocation gate;
+  /** User scopes are a live lookup behind the revocation gate;
    *  system principals hold nothing of their own (their authority arrives as
    *  fixed scopes); every failure path is the empty set. */
   private readonly resolveScopes = async (principal: string): Promise<ScopeSet> => {
@@ -172,7 +226,7 @@ export class Engine {
   }
 
   /** Draft write — no scope gate here: the draft is private, and settle is
-   *  the boundary where write/admin authority is checked (SPEC §4–§5). */
+   *  the boundary where write/admin authority is checked. */
   async write(principal: string, rel: string, content: string): Promise<void> {
     parsePrincipal(principal);
     await this.drafts.write(principal, rel, content, this.repo);
@@ -181,6 +235,24 @@ export class Engine {
   async delete(principal: string, rel: string): Promise<void> {
     parsePrincipal(principal);
     await this.drafts.delete(principal, rel, this.repo);
+  }
+
+  /** The principal's draft, each path beside its HEAD content, sorted by rel. */
+  async draft(principal: string): Promise<DraftFile[]> {
+    parsePrincipal(principal);
+    const entries = await this.drafts.load(principal);
+    const head = await this.repo.headSha();
+    const out: DraftFile[] = [];
+    for (const rel of [...entries.keys()].sort()) {
+      const entry = entries.get(rel)!;
+      out.push({
+        rel,
+        shared: await this.repo.readAt(head, rel),
+        content: entry.content,
+        conflicted: entry.conflicted === true,
+      });
+    }
+    return out;
   }
 
   async listFiles(principal: string): Promise<string[]> {
@@ -221,15 +293,17 @@ export class Engine {
       connectors: this.connectorSources,
       kindLints: this.kindLints,
     });
-    // Content reload after every successful settle (SPEC §10) — a new
+    // Content reload after every successful settle — a new
     // workflow is dispatchable, and its schedule armed, without a restart.
     if (result.ok && result.committed.length > 0) await this.reload();
     return result;
   }
 
-  /** The engine-supplied half of the settle lint (SPEC §6): tool extract
-   *  findings + the workspace grant ceiling, and workflow findings including
-   *  D28-①/④ against the union of registered and staged workflow URIs. */
+  /** The engine-supplied half of the settle lint: tool extract findings +
+   *  the workspace grant ceiling, workflow findings — including
+   *  workflow_scope_not_held and agent_tools_not_route — against the union
+   *  of registered and staged workflow URIs, and delegation findings
+   *  against those same workflows. */
   private readonly kindLints = async (
     staged: StagedFile[],
     ctx: LintCtx,
@@ -237,12 +311,16 @@ export class Engine {
     const errors: LintError[] = [];
 
     const workflowUris = new Set<string>();
+    const workflowsByUri = new Map<string, WorkflowFile>();
     for (const kind of this.registry.all()) {
-      if (kind.type === 'workflow') workflowUris.add(kind.uri);
+      if (kind.type !== 'workflow') continue;
+      workflowUris.add(kind.uri);
+      workflowsByUri.set(kind.uri, kind.workflow);
     }
 
     const tools: { file: StagedFile; content: string }[] = [];
     const workflows: { file: StagedFile; content: string }[] = [];
+    const delegations: { file: StagedFile; content: string }[] = [];
     for (const f of staged) {
       if (f.content === null || f.boundary === null) continue;
       if (!f.rel.startsWith(f.boundary.dir + '/')) continue;
@@ -253,6 +331,8 @@ export class Engine {
         workflows.push({ file: f, content: f.content });
         const stem = (f.rel.split('/').pop() ?? f.rel).replace(/\.ya?ml$/, '');
         workflowUris.add(`${f.boundary.contract.name}://${stem}`);
+      } else if (DELEGATION_REL.test(inWs)) {
+        delegations.push({ file: f, content: f.content });
       }
     }
 
@@ -264,14 +344,33 @@ export class Engine {
       }
     }
 
+    const catalog = workflows.length > 0 ? await loadCatalog(this.catalogPath) : null;
     for (const { file, content } of workflows) {
       const { workflow, errors: wfErrors } = parseWorkflowFile(file.rel, content);
       errors.push(...wfErrors);
       if (workflow !== null) {
+        workflowsByUri.set(`${file.boundary!.contract.name}://${workflow.name}`, workflow);
         errors.push(
           ...lintWorkflowFile(file.rel, workflow, {
             settlerScopes: ctx.settlerScopes,
             workflowUris,
+            models: file.boundary!.contract.models,
+            catalog: catalog!,
+          }),
+        );
+      }
+    }
+
+    for (const { file, content } of delegations) {
+      const { delegation, errors: dErrors } = parseDelegationFile(file.rel, content);
+      errors.push(...dErrors);
+      if (delegation !== null) {
+        errors.push(
+          ...lintDelegationFile(delegation, {
+            settler: ctx.settler,
+            ...(ctx.via === undefined ? {} : { via: ctx.via }),
+            workflows: workflowsByUri,
+            nowMs: Date.now(),
           }),
         );
       }
@@ -280,8 +379,60 @@ export class Engine {
     return errors;
   };
 
-  /** Full recompile + atomic registry swap + schedule reconcile (SPEC §10,
-   *  §12). Runs at boot and after every successful settle. */
+  /** What every class resolves to right now — the catalog on disk against
+   *  the contracts at HEAD. A class that cannot resolve says why. */
+  async models(): Promise<ModelsReport> {
+    const catalog = await loadCatalog(this.catalogPath);
+    const workspaces: ModelsReport['workspaces'] = [];
+    for (const b of this.boundaries) {
+      const block = b.contract.models;
+      if (block === undefined) continue;
+      const classes: ModelsReport['workspaces'][number]['classes'] = [];
+      for (const name of Object.keys(block.classes)) {
+        try {
+          classes.push({ name, model: resolveClass(block, name, catalog).id });
+        } catch (e) {
+          classes.push({ name, model: null, error: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      workspaces.push({ name: b.contract.name, approved: [...block.approved], classes });
+    }
+    return { catalog: summarize(catalog), workspaces };
+  }
+
+  /** The one way the catalog changes: fetch what each provider lists today
+   *  (OpenRouter needs no key; Anthropic is skipped without one), write it,
+   *  and report every class whose resolution moved — a catalog update is
+   *  never allowed to change what runs silently. */
+  async refreshCatalog(opts: {
+    anthropicApiKey?: string;
+    fetchImpl?: FetchLike;
+    now?: () => number;
+  } = {}): Promise<RefreshCatalogResult> {
+    const fetchImpl = opts.fetchImpl ?? fetch;
+    const now = opts.now ?? Date.now;
+    const before = await loadCatalog(this.catalogPath);
+    const fetched: Partial<Record<Provider, CatalogEntry[]>> = {
+      openrouter: await fetchOpenRouterModels(fetchImpl, now),
+    };
+    const skipped: Provider[] = [];
+    if (opts.anthropicApiKey !== undefined && opts.anthropicApiKey !== '') {
+      fetched.anthropic = await fetchAnthropicModels(opts.anthropicApiKey, fetchImpl);
+    } else {
+      skipped.push('anthropic');
+    }
+    const after = mergeCatalog(before, fetched, new Date(now()).toISOString().slice(0, 10));
+    await saveCatalog(this.catalogPath, after);
+    const changes = diffResolutions(
+      this.boundaries.map((b) => ({ name: b.contract.name, models: b.contract.models })),
+      before,
+      after,
+    );
+    return { catalog: summarize(after), skipped, changes };
+  }
+
+  /** Full recompile + atomic registry swap + schedule reconcile. Runs at
+   *  boot and after every successful settle. */
   async reload(): Promise<{ kinds: number; errors: LintError[] }> {
     const head = await this.repo.headSha();
     const wsFiles = new Map<string, string>();
@@ -292,11 +443,11 @@ export class Engine {
     }
     this.boundaries = findBoundaries(wsFiles).boundaries;
 
-    const { kinds, errors } = await loadKinds(this.repo, {
+    const { kinds, delegations, errors } = await loadKinds(this.repo, {
       cacheDir: this.cacheDir,
       toolModulePath: this.toolModulePath,
     });
-    this.registry.replaceAll(kinds);
+    this.registry.replaceAll(kinds, delegations);
     this.scheduler.reconcile();
     return { kinds: kinds.length, errors };
   }
@@ -337,7 +488,7 @@ export class Engine {
   }
 
   async close(): Promise<void> {
-    this.scheduler.stop();
+    await this.scheduler.stop();
     if (this.syncTimer !== null) {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
