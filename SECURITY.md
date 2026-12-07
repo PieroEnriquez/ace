@@ -1,11 +1,11 @@
 # Security
 
-## Reporting a vulnerability
+## Reporting a problem
 
-Report it privately through GitHub: the repository's **Security** tab,
-**Report a vulnerability**. Please do not open a public issue for
-something exploitable. Say what you did, what happened, and what you
-expected the engine to refuse; a failing test is the best report there is.
+ace is a proof of concept, not something to run in production, so there
+is nothing to protect by keeping a report quiet: open an ordinary issue.
+Say what you did, what happened, and what you expected the engine to
+refuse; a failing test is the best report there is.
 
 ## What the engine promises
 
