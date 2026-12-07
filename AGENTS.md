@@ -37,7 +37,7 @@ proven and what comes next, then the rest of this file.
 |---|---|
 | `sdk` (`src/models/`) | the catalog (provider facts, seed snapshot, refresh and merge) and the classes (the `models:` contract block, the resolver, the change report) |
 | `sdk` (`src/content/`) | git plane, workspace contracts, drafts/overlay, settle + lint |
-| `sdk` (`src/runtime/`) | registry, runner (dispatch/asks/agent loop), workflow + tool compilers, delegation files, reload, scheduler, sync, seeds |
+| `sdk` (`src/runtime/`) | registry, runner (dispatch/asks/agent loop), workflow + tool compilers, the tool process boundary (tool-process, tool-host), delegation files, reload, scheduler, sync, seeds |
 | `sdk` (`src/adapters/`) | reference hosts: both model adapters, the prefix router, ScriptedModel, file identity, file run store, clients router |
 | `sdk` (src root) | the shared vocabulary (errors/principal/scopes/providers), the four host interfaces, the engine facade, defaults, RunStore conformance check |
 | `cli` | `ace`, its RPC and MCP surfaces, and the demo payload |

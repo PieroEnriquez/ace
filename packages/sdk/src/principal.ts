@@ -50,6 +50,30 @@ export function formatPrincipal(p: Principal): string {
   return p.kind === 'user' ? `user:${p.id}` : `system:${p.name}`;
 }
 
+/** What a surface says about itself, beside who is calling. `via:
+ *  'machine'` means no person is at the controls; `agent` is the machine's
+ *  own name for the record. Neither changes what the caller may do — a
+ *  machine wearing alice has alice's scopes, less what only a person may. */
+export interface Surface {
+  via?: 'machine';
+  agent?: string;
+}
+
+/** Who performed an act, for the record: the person, or the agent that
+ *  acted wearing their name. */
+export function actedBy(principal: string, surface: Surface | undefined): string {
+  if (surface?.via !== 'machine') return principal;
+  const agent = surface.agent ?? 'unnamed';
+  if (!LEAF.test(agent)) {
+    throw new EngineError(
+      'invalid_input',
+      `not a valid agent name: ${JSON.stringify(agent)}`,
+      'Name the agent with [a-z0-9-]{1,64}, e.g. claude-code.',
+    );
+  }
+  return `agent:${agent} (as ${principal})`;
+}
+
 export function isUser(p: Principal): p is { kind: 'user'; id: string } {
   return p.kind === 'user';
 }

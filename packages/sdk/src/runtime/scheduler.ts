@@ -80,7 +80,7 @@ export class Scheduler {
   async stop(): Promise<void> {
     for (const entry of this.schedules.values()) entry.timer.stop();
     this.schedules.clear();
-    await Promise.allSettled([...this.inflight]);
+    await Promise.allSettled(this.inflight);
   }
 
   private arm(uri: string, cron: string, scopeKey: string, scopes: ScopeSet): void {
@@ -89,11 +89,13 @@ export class Scheduler {
       scopeKey,
       failures: 0,
       disarmed: false,
-      // protect: a slow run never overlaps itself; unref: an idle timer
-      // never keeps the process alive.
+      // protect: a slow run never overlaps itself, which holds only while
+      // the timer is handed the run to wait on; unref: an idle timer never
+      // keeps the process alive.
       timer: new Cron(cron, { protect: true, unref: true }, () => {
         const run = this.fire(uri, scopes, entry).finally(() => this.inflight.delete(run));
         this.inflight.add(run);
+        return run;
       }),
     };
     this.schedules.set(uri, entry);

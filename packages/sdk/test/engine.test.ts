@@ -418,7 +418,7 @@ describe('sync', () => {
       total: 5,
     });
     const failed = events.find((ev) => ev.type === 'step.failed');
-    expect((failed?.data['error'] as { code: string }).code).toBe('connector_fetch_failed');
+    expect((failed!.data['error'] as { code: string }).code).toBe('connector_fetch_failed');
     expect(events[events.length - 1]!.type).toBe('run.finished'); // one source down never blocks the run
 
     // second run: ticket-2 no longer returned → orphan deleted, nothing rewritten

@@ -11,7 +11,7 @@ in what order the rest should come.
 
 A proof here is a test that runs offline, from a fresh repo, and fails
 if the claim stops holding. The storyboard in `tests/e2e/demo.test.ts`
-is seventeen such beats over the default seed, in dispatch order, with
+is nineteen such beats over the default seed, in dispatch order, with
 state flowing from beat to beat on purpose. Each of the five demands has
 beats that exist only to break it; the unit tests under
 `packages/sdk/test/` cover the rules the storyboard's one path does not
@@ -29,7 +29,7 @@ Two guardrail tests hold the shape of the code itself: dependency
 direction inside the SDK, and no citation of a path that does not exist,
 so the documents stay true to the tree.
 
-What the proof is not: a load test, a security audit of the import wall,
+What the proof is not: a load test, a security audit of the tool boundary,
 a multi-tenant deployment, or a claim that the reference adapters are
 production-grade. Those are the next sections.
 
@@ -75,13 +75,22 @@ Each of these is missing on purpose, and each has a place to go.
   a *subset* of a person's scopes would be text in a workspace too,
   settled under the same gate and intersected like everything else. The
   reservation keeps the name free.
-- **Secrets.** Tools cannot import `process`, so there is no way to leak
-  a secret from content. Credentials belong inside the client rows the
-  host wrote, behind `ClientsHost`.
-- **Sandboxing.** Tools are bundled behind an import wall and
-  byte-checked against their source, which is a strong static guarantee
-  and not an isolation boundary. Process or container isolation attaches
-  in the clients and tool runtime, per run.
+- **Secrets.** Credentials belong inside the client rows the host wrote,
+  behind `ClientsHost`; a tool is handed names, never values. A tool
+  runs in its own process with an empty environment and no filesystem,
+  so the engine's keys are not there to read; the import wall and the
+  identifier scan remain what makes an attempt visible in review.
+- **Sandboxing.** Every tool call, and every evaluation of a tool at
+  settle, runs in a fresh child process under Node's permission model:
+  no files beyond its own bundle, no network, no child processes, no
+  environment, nothing kept between calls; its one way out is a client
+  call the engine checks. That is process isolation and it is the
+  light version. The child still shares the host's kernel, clock and
+  CPU, has no memory or time limit, and leans on a permission model
+  Node itself does not offer as a security boundary against hostile
+  code. The right home for a tool nobody reviewed is an isolated VM
+  per run, speaking the same message protocol; it attaches behind
+  `runtime/tool-process.ts` without the rest of the engine noticing.
 - **Dashboards and notifications.** Everything they would show is
   already in the run store and the inbox; they are readers.
 - **A search index.** Grep is correct at this size; an index attaches
@@ -172,8 +181,9 @@ each adds a beat to the storyboard.
 
 1. **Harden the core.** A locking or server-only run store so the CLI
    and `ace rpc` can share a repo; idempotency keys and cancel on RPC;
-   token and cost accounting on every `agent.model_call` event, so a
-   workspace can carry a budget the way it carries a model policy.
+   cost beside the token counts each `agent.model_call` event already
+   carries, so a workspace can carry a budget the way a step does and
+   the way it carries a model policy.
    Proves: the engine survives real concurrency without a second write
    path.
 2. **Real identity and secrets.** An SSO-backed `IdentityHost` with
@@ -181,10 +191,12 @@ each adds a beat to the storyboard.
    a vault behind `ClientsHost`; service principals for connectors.
    Proves: a production directory can own the scopes and nothing in
    content ever sees a credential.
-3. **Isolation.** Tool execution in a sandbox per run with resource and
-   network limits, behind the tool runtime; the import wall stays as the
-   static layer. Proves: a malicious tool that passed review still cannot
-   reach past its clients.
+3. **Isolation.** Tools already run in a restricted child process per
+   call; move that process into an isolated VM per run with memory, time
+   and network limits, behind the same tool runtime, with the import
+   wall staying as the static layer. Proves: a malicious tool that
+   passed review still cannot reach past its clients, even with a
+   runtime escape in hand.
 4. **Surfaces.** Slack after Discord; a review UI for drafts and settles
    that shows a lint result like a CI check; a run dashboard; inbox
    notifications with the deadline. Proves: the same engine serves many

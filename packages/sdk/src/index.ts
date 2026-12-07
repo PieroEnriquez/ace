@@ -4,6 +4,8 @@ export { EngineError, ERROR_CODES, type ErrorCode, type LintError } from './erro
 export {
   parsePrincipal,
   formatPrincipal,
+  actedBy,
+  type Surface,
   isUser,
   SYSTEM_SYNC,
   SYSTEM_CRON,
@@ -78,6 +80,7 @@ export { findRefs, substitute, refIsValid, type TemplateBag } from './runtime/te
 export { defineTool, type ToolDefinition, type ToolCtx } from './runtime/tool-runtime.js';
 export { extractToolManifest, type ToolManifest } from './runtime/static-extract.js';
 export { compileTool, type CompileOpts } from './runtime/tool-compile.js';
+export type { LoadedTool } from './runtime/tool-process.js';
 export { KindRegistry, type Kind } from './runtime/registry.js';
 export {
   Runner,

@@ -215,7 +215,9 @@ Kill the process between dispatch and resume — the question survives.
 
 Now let an agent in. `ace mcp` serves the same engine to any MCP-speaking
 agent, as alice. Through it the agent edits the release policy and
-settles: the commit lands, with `Asked-By` and `Acted-By` trailers. It
+settles: the commit lands, with `Asked-By: user:alice` and
+`Acted-By: agent:<its name> (as user:alice)`, so git can tell her agent's
+commit from her own. It
 writes a tool claiming a scope the workspace never declared and settles:
 `tool_scope_exceeds_workspace`, the same refusal a typo gets, and HEAD
 does not move. It dispatches the signoff and tries to approve its own
@@ -230,7 +232,7 @@ operates; the agent that writes itself one is refused at settle:
 ```yaml
 # qa/delegations/alice.yaml
 from: alice
-until: 2026-11-01T00:00:00Z
+until: 2027-06-01T00:00:00Z
 asks:
   - { kind: qa://release-signoff, step: approve }
 ```

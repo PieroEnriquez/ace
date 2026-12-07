@@ -1,24 +1,52 @@
 /**
  * Anthropic ModelProvider over plain global fetch — no SDK.
- * Maps ONE tool call or the final content to the ModelTurn union. When
- * outputSchema is set, a 'respond only with JSON' system suffix asks for
- * JSON; a response that fails to parse comes back as the raw text in an
- * `output` turn, and the engine's schema validator drives the retry.
+ * Maps the reply's tool calls or its final content to the ModelTurn union, and
+ * speaks the transcript natively: tool calls and results as tool_use /
+ * tool_result blocks, and each reply handed back whole (`replay`), so the
+ * model's reasoning survives from one turn of a step to the next.
+ *
+ * When outputSchema is set, a 'respond only with JSON' system suffix asks
+ * for it on every turn. Where the catalog says the model enforces a schema
+ * and the schema has a closed form, it also goes to the API
+ * (output_config.format), but only for a request that declares no tools.
+ * Two things measured against the live API decide that. A constrained
+ * reply has nowhere to say "let me look that up" except the schema, and a
+ * model that fills it in as a placeholder has, as far as anyone can tell,
+ * answered. And the format is part of what the API caches: switching it
+ * on for a step's last turn re-bills the whole transcript. Either way a
+ * reply that fails to parse comes back as the raw text in an `output`
+ * turn, and the engine's schema validator drives the retry.
  *
  * Error policy: a bad request (4xx: key, model, malformed body) throws
- * EngineError('invalid_input'); everything else (network, 429, 5xx) throws
- * EngineError('model_call_failed').
+ * EngineError('invalid_input'); everything else (network, timeout, 429,
+ * 5xx) throws EngineError('model_call_failed'). A 200 is not yet an answer:
+ * a reply the model did not finish (a refusal, a cut at max_tokens, a full
+ * context window) is `model_call_failed` naming the stop reason, never an
+ * empty output for the schema check to misread.
  */
 
 import { EngineError } from '../errors.js';
-import type { ModelProvider, ModelRequest, ModelToolDef, ModelTurn } from '../hosts.js';
+import type { ModelMsg, ModelProvider, ModelRequest, ModelToolDef, ModelTurn } from '../hosts.js';
+import { closedSchema } from '../json-schema.js';
 
 export interface AnthropicModelOptions {
   apiKey: string;
 }
 
-const ANTHROPIC_VERSION = '2023-06-01';
-const MAX_TOKENS = 4096;
+export const ANTHROPIC_VERSION = '2026-10-21';
+// Thinking counts toward max_tokens and the current models always think, so
+// the ceiling has to leave room for both the reasoning and the answer.
+const MAX_TOKENS = 16_000;
+export const MODEL_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** What to do about a refused request, by status: the generic "check the
+ *  key" is wrong for a retired model or an oversized prompt. */
+export function badRequestHint(status: number, keyName: string): string {
+  if (status === 401 || status === 403) return `Check ${keyName} and what that key may use.`;
+  if (status === 404) return 'The provider does not serve this model id (retired or mistyped); run `ace models refresh` and approve a current one.';
+  if (status === 413) return 'The request is too large; shorten the step prompt or what its tools return.';
+  return "Read the provider's message above; the request itself was refused, so a retry will not help.";
+}
 
 /** Tool URIs carry ':' and '/'; API tool names may not. The mapping is
  *  remembered so a returned tool_use routes back to the real URI. */
@@ -64,8 +92,54 @@ export function textToOutput(text: string, outputSchema: object | undefined): Mo
 interface AnthropicContentBlock {
   type: string;
   text?: string;
+  id?: string;
   name?: string;
   input?: unknown;
+}
+
+function toAnthropicMessage(m: ModelMsg, nameByUri: ReadonlyMap<string, string>): object {
+  if (m.role === 'user') return { role: 'user', content: m.content };
+  if (m.role === 'tool') {
+    return {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: m.callId,
+          content: m.content,
+          ...(m.isError ? { is_error: true } : {}),
+        },
+      ],
+    };
+  }
+  // The reply as this adapter received it; anything else is a turn another
+  // provider wrote, said in the nearest native form.
+  if (Array.isArray(m.turn.replay)) return { role: 'assistant', content: m.turn.replay };
+  if (m.turn.kind === 'output') return { role: 'assistant', content: JSON.stringify(m.turn.output) };
+  return {
+    role: 'assistant',
+    content: [m.turn, ...(m.turn.more ?? [])].map((c) => ({
+      type: 'tool_use',
+      id: c.callId,
+      name: nameByUri.get(c.uri) ?? c.uri,
+      input: c.input,
+    })),
+  };
+}
+
+/** The results of one turn's calls go back together, in one user message. */
+function toAnthropicMessages(messages: readonly ModelMsg[], nameByUri: ReadonlyMap<string, string>): object[] {
+  const out: { role?: string; content?: unknown }[] = [];
+  for (const m of messages) {
+    const next = toAnthropicMessage(m, nameByUri) as { role: string; content: unknown };
+    const prev = out[out.length - 1];
+    if (m.role === 'tool' && prev?.role === 'user' && Array.isArray(prev.content)) {
+      prev.content.push(...(next.content as unknown[]));
+    } else {
+      out.push(next);
+    }
+  }
+  return out;
 }
 
 export class AnthropicModel implements ModelProvider {
@@ -84,22 +158,32 @@ export class AnthropicModel implements ModelProvider {
     const uriByName = toolNameMap(tools);
     const nameByUri = new Map([...uriByName].map(([name, uri]) => [uri, name]));
 
+    const format =
+      req.structured === true && req.outputSchema !== undefined && tools.length === 0
+        ? closedSchema(req.outputSchema, { optionalProperties: true })
+        : null;
     const body: Record<string, unknown> = {
       model: stripProvider(req.model, 'anthropic'),
       max_tokens: MAX_TOKENS,
-      system:
-        req.outputSchema !== undefined ? req.system + jsonOnlySuffix(req.outputSchema) : req.system,
-      messages: req.messages.map((m) => ({ role: m.role, content: m.content })),
+      system: req.outputSchema !== undefined ? req.system + jsonOnlySuffix(req.outputSchema) : req.system,
+      messages: toAnthropicMessages(req.messages, nameByUri),
+      // A step resends its growing transcript every turn; the unchanged
+      // prefix is read from cache instead of billed again.
+      cache_control: { type: 'ephemeral' },
     };
-    if (req.effort !== undefined) body['output_config'] = { effort: req.effort };
+    if (req.effort !== undefined || format !== null) {
+      body['output_config'] = {
+        ...(req.effort !== undefined ? { effort: req.effort } : {}),
+        ...(format !== null ? { format: { type: 'json_schema', schema: format } } : {}),
+      };
+    }
     if (tools.length > 0) {
       body['tools'] = tools.map((t) => ({
         name: nameByUri.get(t.uri)!,
         description: t.description,
         input_schema: t.inputSchema,
       }));
-      // The loop protocol is one tool call per turn; only the first tool_use block is read.
-      body['tool_choice'] = { type: 'auto', disable_parallel_tool_use: true };
+      if (req.toolChoice === 'none') body['tool_choice'] = { type: 'none' };
     }
 
     let res: Response;
@@ -112,6 +196,7 @@ export class AnthropicModel implements ModelProvider {
           'anthropic-version': ANTHROPIC_VERSION,
         },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
       });
     } catch (e) {
       throw new EngineError(
@@ -126,7 +211,7 @@ export class AnthropicModel implements ModelProvider {
         throw new EngineError(
           'invalid_input',
           `anthropic /v1/messages returned ${res.status}: ${detail}`,
-          'Check the apiKey and model id passed to AnthropicModel.',
+          badRequestHint(res.status, 'ANTHROPIC_API_KEY'),
         );
       }
       throw new EngineError(
@@ -136,20 +221,68 @@ export class AnthropicModel implements ModelProvider {
       );
     }
 
-    const json = (await res.json()) as { content?: AnthropicContentBlock[] };
-    const blocks = json.content ?? [];
-    const toolUse = blocks.find((b) => b.type === 'tool_use');
-    if (toolUse !== undefined) {
-      return {
-        kind: 'tool_call',
-        uri: uriByName.get(toolUse.name ?? '') ?? (toolUse.name ?? ''),
-        input: toolUse.input,
+    const json = (await res.json()) as {
+      content?: AnthropicContentBlock[];
+      stop_reason?: string | null;
+      stop_details?: { category?: string | null } | null;
+      usage?: {
+        input_tokens?: number;
+        cache_creation_input_tokens?: number | null;
+        cache_read_input_tokens?: number | null;
+        output_tokens?: number;
       };
+    };
+    // Checked before any block is read: a tool_use cut short carries partial input.
+    if (json.stop_reason === 'refusal') {
+      const category = json.stop_details?.category;
+      throw new EngineError(
+        'model_call_failed',
+        `${req.model} declined the request (stop_reason refusal${typeof category === 'string' ? `, category ${category}` : ''})`,
+        'Rephrase the step, or pin a different approved model; a retry of the same request is declined the same way.',
+      );
+    }
+    if (json.stop_reason === 'max_tokens') {
+      throw new EngineError(
+        'model_call_failed',
+        `${req.model} was cut off at max_tokens (${MAX_TOKENS}) before it finished`,
+        'Lower the step effort or ask for a shorter output; the reply was truncated, not wrong.',
+      );
+    }
+    if (json.stop_reason === 'model_context_window_exceeded') {
+      throw new EngineError(
+        'model_call_failed',
+        `${req.model} ran out of context window before it finished`,
+        "Shorten the step prompt or what its tools return, or approve a model with a larger window.",
+      );
+    }
+    const blocks = json.content ?? [];
+    const u = json.usage;
+    const rest = {
+      replay: blocks,
+      ...(u !== undefined
+        ? {
+            usage: {
+              inputTokens:
+                (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
+              outputTokens: u.output_tokens ?? 0,
+            },
+          }
+        : {}),
+    };
+    const [first, ...more] = blocks
+      .filter((b) => b.type === 'tool_use')
+      .map((b) => ({
+        uri: uriByName.get(b.name ?? '') ?? (b.name ?? ''),
+        input: b.input,
+        ...(b.id !== undefined ? { callId: b.id } : {}),
+      }));
+    if (first !== undefined) {
+      return { kind: 'tool_call', ...first, ...(more.length > 0 ? { more } : {}), ...rest };
     }
     const text = blocks
       .filter((b) => b.type === 'text')
       .map((b) => b.text ?? '')
       .join('');
-    return textToOutput(text, req.outputSchema);
+    return { ...textToOutput(text, req.outputSchema), ...rest };
   }
 }

@@ -16,6 +16,7 @@ import type {
 } from '../src/hosts.js';
 import type { Delegation } from '../src/runtime/delegation-file.js';
 import { KindRegistry, type Kind } from '../src/runtime/registry.js';
+import type { LoadedTool } from '../src/runtime/tool-process.js';
 import { Runner, type RunnerDeps } from '../src/runtime/runner.js';
 import { defineTool, type ToolDefinition } from '../src/runtime/tool-runtime.js';
 import { parseWorkflowFile } from '../src/runtime/workflow-file.js';
@@ -100,6 +101,7 @@ interface HarnessOpts {
   store?: MemoryRunStore;
   now?: () => number;
   readFile?: RunnerDeps['readFile'];
+  listFiles?: RunnerDeps['listFiles'];
 }
 
 function harness(opts: HarnessOpts) {
@@ -131,6 +133,7 @@ function harness(opts: HarnessOpts) {
     },
     resolveScopes: async (principal: string) => new Set(users[principal.split(':')[1]!] ?? []),
     readFile: opts.readFile ?? (async () => null),
+    listFiles: opts.listFiles ?? (async () => []),
     loadCatalog: async () => seedCatalog(),
     askDefaultExpiryMs: 60_000,
   };
@@ -140,8 +143,22 @@ function harness(opts: HarnessOpts) {
 
 // ---------- fixtures ----------
 
-function routeKind(uri: string, tool: ToolDefinition): Kind {
-  return { type: 'route', uri, scope: [tool.scope], description: tool.description, tool };
+// The runner's own logic is what these tests weigh, so the tool is held
+// in-process here; the process boundary has its own tests in tools.test.ts.
+function routeKind(uri: string, def: ToolDefinition): Kind {
+  const tool: LoadedTool = {
+    name: def.name,
+    description: def.description,
+    scope: def.scope,
+    clients: def.clients,
+    inputSchema: z.toJSONSchema(def.input),
+    parse: async (input) => {
+      const parsed = def.input.safeParse(input);
+      return parsed.success ? { success: true, data: parsed.data } : { success: false, message: parsed.error.message };
+    },
+    run: (input, ctx) => def.run(input, ctx),
+  };
+  return { type: 'route', uri, scope: [def.scope], description: def.description, tool };
 }
 
 function workflowKind(uri: string, name: string, yaml: string): Kind {
@@ -578,19 +595,59 @@ describe('agent steps', () => {
 
     // the read ran at the run's scopes
     expect(reads).toEqual([[['qa'], 'qa/release-policy.md']]);
-    // the model saw the fixed toolbox: the step's route plus the built-in read
+    // the model saw the fixed toolbox: the step's route plus the built-ins
     expect(model.requests[0]!.tools!.map((tool) => tool.uri)).toEqual([
       'qa://order-lookup',
       'engine://read',
+      'engine://list',
+      'engine://search',
     ]);
-    expect(model.requests[0]!.messages[0]!.content).toContain('order o-1');
-    // tool results were fed back
-    expect(model.requests[1]!.messages.some((m) => m.content.includes('releases up to 100'))).toBe(true);
-    expect(model.requests[2]!.messages.some((m) => m.content.includes('"total":42'))).toBe(true);
+    expect(model.requests[0]!.messages[0]).toEqual({ role: 'user', content: expect.stringContaining('order o-1') });
+    // each call came back as the model's own turn, then its result in the tool role
+    expect(model.requests[2]!.messages.slice(1)).toEqual([
+      { role: 'assistant', turn: { kind: 'tool_call', uri: 'engine://read', input: { path: 'qa/release-policy.md' }, callId: 'call-1' } },
+      { role: 'tool', callId: 'call-1', uri: 'engine://read', content: '"releases up to 100"', isError: false },
+      { role: 'assistant', turn: { kind: 'tool_call', uri: 'qa://order-lookup', input: { orderId: 'o-1' }, callId: 'call-2' } },
+      { role: 'tool', callId: 'call-2', uri: 'qa://order-lookup', content: expect.stringContaining('"total":42'), isError: false },
+    ]);
 
     const types = eventTypes(store, (result as { runId: string }).runId);
     expect(types.filter((tp) => tp === 'agent.model_call')).toHaveLength(3);
+    // the log says what the model asked for, not only which tool it used
+    const firstCall = store.events.get((result as { runId: string }).runId)!.find((e) => e.type === 'agent.model_call')!;
+    expect(firstCall.data).toMatchObject({ uri: 'engine://read', input: { path: 'qa/release-policy.md' } });
     expect(types).toContain('step.output');
+  });
+
+  it('several calls in one turn run in order and spend one turn: each result goes back under its own call', async () => {
+    const model = new ScriptedModel([
+      {
+        kind: 'tool_call',
+        uri: 'engine://read',
+        input: { path: 'qa/release-policy.md' },
+        more: [{ uri: 'qa://order-lookup', input: { orderId: 'o-1' } }, { uri: 'engine://read', input: { path: 'qa/missing.md' } }],
+      },
+      { kind: 'output', output: { amount: 21 } },
+    ]);
+    const { runner, store } = harness({
+      registry: qaRegistry(),
+      model,
+      readFile: async (_scopes: ScopeSet, rel: string) => (rel === 'qa/release-policy.md' ? 'releases up to 100' : null),
+    });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result).toMatchObject({ status: 'done', output: { amount: 21 } });
+
+    expect(model.requests).toHaveLength(2);
+    expect(model.requests[1]!.messages.slice(2)).toEqual([
+      { role: 'tool', callId: 'call-1', uri: 'engine://read', content: '"releases up to 100"', isError: false },
+      { role: 'tool', callId: 'call-1-2', uri: 'qa://order-lookup', content: expect.stringContaining('"total":42'), isError: false },
+      { role: 'tool', callId: 'call-1-3', uri: 'engine://read', content: expect.stringContaining('invalid_input'), isError: true },
+    ]);
+    const logged = store.events.get((result as { runId: string }).runId)!.find((e) => e.type === 'agent.model_call')!;
+    expect(logged.data).toMatchObject({
+      uri: 'engine://read',
+      more: [{ uri: 'qa://order-lookup', input: { orderId: 'o-1' } }, { uri: 'engine://read', input: { path: 'qa/missing.md' } }],
+    });
   });
 
   it('invalid output retries ONCE with the validation error, then fails', async () => {
@@ -604,7 +661,7 @@ describe('agent steps', () => {
 
     expect(model.requests).toHaveLength(2);
     const retryMsg = model.requests[1]!.messages[model.requests[1]!.messages.length - 1]!;
-    expect(retryMsg.role).toBe('user');
+    if (retryMsg.role !== 'user') throw new Error('the retry is a user message');
     expect(retryMsg.content).toContain('did not match the required schema');
     expect(retryMsg.content).toContain('$.amount');
     expect(store.summaries.get((result as { runId: string }).runId)?.status).toBe('failed');
@@ -633,6 +690,93 @@ describe('agent steps', () => {
     if (result.status !== 'failed') throw new Error('unreachable');
     expect(result.error.code).toBe('invalid_input');
     expect(result.error.message).toContain('8-turn cap');
+  });
+
+  it('a step out of budget is told to answer, and its answer stands: the work is not thrown away', async () => {
+    const budgeted = (budget: string): KindRegistry => {
+      const registry = new KindRegistry();
+      registry.register(routeKind('qa://order-lookup', lookupTool));
+      registry.register(
+        workflowKind('qa://recommend', 'recommend', RECOMMEND_YAML.replace('      tools:', `      budget: ${budget}\n      tools:`)),
+      );
+      return registry;
+    };
+    const lookup: ModelTurn = { kind: 'tool_call', uri: 'qa://order-lookup', input: { orderId: 'o-1' } };
+
+    // turns: the second of two is the last
+    const byTurns = new ScriptedModel([lookup, { kind: 'output', output: { amount: 7 } }]);
+    const first = harness({ registry: budgeted('{ turns: 2 }'), model: byTurns });
+    expect(await first.runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice')).toMatchObject({
+      status: 'done',
+      output: { amount: 7 },
+    });
+    expect(byTurns.requests[0]!.toolChoice).toBeUndefined();
+    expect(byTurns.requests[1]!.toolChoice).toBe('none');
+    expect(byTurns.requests[1]!.messages.at(-1)).toEqual({
+      role: 'user',
+      content: expect.stringContaining('reached its budget'),
+    });
+
+    // tokens: what the provider reports is what is spent, and it is on the run
+    const byTokens = new ScriptedModel([
+      { ...lookup, usage: { inputTokens: 900, outputTokens: 200 } },
+      { kind: 'output', output: { amount: 7 }, usage: { inputTokens: 1200, outputTokens: 40 } },
+    ]);
+    const second = harness({ registry: budgeted('{ tokens: 1000 }'), model: byTokens });
+    const done = await second.runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(done.status).toBe('done');
+    expect(byTokens.requests[1]!.toolChoice).toBe('none');
+    const calls = second.store.events.get(done.runId)!.filter((e) => e.type === 'agent.model_call');
+    expect(calls.map((e) => e.data['usage'])).toEqual([
+      { inputTokens: 900, outputTokens: 200 },
+      { inputTokens: 1200, outputTokens: 40 },
+    ]);
+
+    // told to answer, it calls a tool anyway: that is the failure
+    const stubborn = new ScriptedModel([{ ...lookup, usage: { inputTokens: 900, outputTokens: 200 } }, lookup]);
+    const third = harness({ registry: budgeted('{ tokens: 1000 }'), model: stubborn });
+    const failed = await third.runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'invalid_input' } });
+    if (failed.status !== 'failed') throw new Error('unreachable');
+    expect(failed.error.message).toContain('1000-token budget');
+  });
+
+  it('list and search see what the run may see; a read that misses is an error naming list, not a null', async () => {
+    const files: Record<string, string> = {
+      'qa/release-policy.md': 'Ship only when critical suites are green.',
+      'qa/extracted/test-reports/runs/2118.md': 'suite checkout: FAILING\nsuite login: green',
+      'qa/extracted/test-reports/runs/2119.md': 'suite checkout: green',
+    };
+    const model = new ScriptedModel([
+      { kind: 'tool_call', uri: 'engine://read', input: { path: 'qa/extracted/test-reports/latest.md' } },
+      { kind: 'tool_call', uri: 'engine://list', input: { prefix: 'qa/extracted/test-reports/' } },
+      { kind: 'tool_call', uri: 'engine://search', input: { query: 'failing' } },
+      { kind: 'output', output: { amount: 0 } },
+    ]);
+    const seenScopes: string[][] = [];
+    const { runner } = harness({
+      registry: qaRegistry(),
+      model,
+      readFile: async (_scopes, rel) => files[rel] ?? null,
+      listFiles: async (scopes) => {
+        seenScopes.push([...scopes]);
+        return Object.keys(files);
+      },
+    });
+    const result = await runner.dispatch('qa://recommend', { orderId: 'o-1' }, 'user:alice');
+    expect(result.status).toBe('done');
+    expect(seenScopes).toEqual([['qa'], ['qa']]);
+
+    const results = model.requests[3]!.messages.filter((m) => m.role === 'tool');
+    expect(results[0]).toMatchObject({ isError: true });
+    expect(JSON.parse(results[0]!.content)).toMatchObject({ code: 'invalid_input', hint: expect.stringContaining('engine://list') });
+    expect(JSON.parse(results[1]!.content)).toEqual({
+      paths: ['qa/extracted/test-reports/runs/2118.md', 'qa/extracted/test-reports/runs/2119.md'],
+    });
+    expect(JSON.parse(results[2]!.content)).toEqual({
+      hits: [{ path: 'qa/extracted/test-reports/runs/2118.md', line: 1, text: 'suite checkout: FAILING' }],
+      truncated: false,
+    });
   });
 });
 

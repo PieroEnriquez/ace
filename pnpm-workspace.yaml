@@ -2,3 +2,7 @@ packages:
   - packages/*
 allowBuilds:
   esbuild: true
+# A release must be a day old before it installs, and a package that
+# stops publishing with provenance is refused, not silently accepted.
+minimumReleaseAge: 1440
+trustPolicy: no-downgrade

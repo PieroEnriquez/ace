@@ -153,22 +153,22 @@ describe('the catalog', () => {
   const json = (body: unknown): Response =>
     new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
-  it('maps the Anthropic list: line, lifecycle, effort levels from capabilities, no price', async () => {
+  it('maps the Anthropic list: line, lifecycle, effort levels and structured output from capabilities, no price', async () => {
     const calls: { url: string; headers: Record<string, string> }[] = [];
     const entries = await fetchAnthropicModels('sk-ant', async (url, init) => {
       calls.push({ url, headers: init?.headers as Record<string, string> });
       return json({
         data: [
           { id: 'claude-sonnet-5-5', line: 'sonnet', created_at: '2026-09-28T00:00:00Z', lifecycle: 'active', max_input_tokens: 1_000_000, capabilities: { effort: { supported: true, low: { supported: true }, medium: { supported: true }, high: { supported: true }, xhigh: { supported: false }, max: null } } },
-          { id: 'claude-haiku-4-5', line: 'haiku', created_at: '2025-10-15T00:00:00Z', lifecycle: 'deprecated', max_input_tokens: 200_000, capabilities: { effort: { supported: false } } },
+          { id: 'claude-haiku-4-5', line: 'haiku', created_at: '2025-10-15T00:00:00Z', lifecycle: 'deprecated', max_input_tokens: 200_000, capabilities: { effort: { supported: false }, structured_outputs: { supported: true } } },
         ],
       });
     });
     expect(calls[0]!.url).toContain('https://api.anthropic.com/v1/models');
     expect(calls[0]!.headers['x-api-key']).toBe('sk-ant');
     expect(entries).toEqual([
-      { id: 'anthropic:claude-sonnet-5-5', provider: 'anthropic', line: 'sonnet', released: '2026-09-28', lifecycle: 'active', context: 1_000_000, tools: true, effort: ['low', 'medium', 'high'], cost: null },
-      { id: 'anthropic:claude-haiku-4-5', provider: 'anthropic', line: 'haiku', released: '2025-10-15', lifecycle: 'deprecated', context: 200_000, tools: true, effort: [], cost: null },
+      { id: 'anthropic:claude-sonnet-5-5', provider: 'anthropic', line: 'sonnet', released: '2026-09-28', lifecycle: 'active', context: 1_000_000, tools: true, structured: false, effort: ['low', 'medium', 'high'], cost: null },
+      { id: 'anthropic:claude-haiku-4-5', provider: 'anthropic', line: 'haiku', released: '2025-10-15', lifecycle: 'deprecated', context: 200_000, tools: true, structured: true, effort: [], cost: null },
     ]);
   });
 
@@ -188,6 +188,25 @@ describe('the catalog', () => {
     expect(entries.map((e) => e.id)).toEqual(['openrouter:x-ai/grok-4.7', 'openrouter:google/gemini-2.5-pro']);
     expect(entries[0]).toMatchObject({ provider: 'openrouter', line: null, tools: true, effort: ['low', 'medium', 'high', 'xhigh', 'max'], cost: 6, lifecycle: 'active' });
     expect(entries[1]).toMatchObject({ effort: [], lifecycle: 'retired', cost: 10 });
+  });
+
+  it('keeps only rows that name one model: rolling aliases and routers are skipped, a "varies" price is no price, listed efforts win', async () => {
+    const row = (id: string, extra: object = {}) => ({ id, created: 1_790_000_000, context_length: 500_000, pricing: { completion: '0.000006' }, supported_parameters: ['tools', 'reasoning'], ...extra });
+    const entries = await fetchOpenRouterModels(async () =>
+      json({
+        data: [
+          row('x-ai/grok-4.7', { reasoning: { mandatory: true, supported_efforts: ['xhigh', 'high', 'medium', 'low'] } }),
+          row('~x-ai/grok-latest', { alias_target: 'x-ai/grok-4.7' }),
+          row('openrouter/auto', { pricing: { completion: '-1' } }),
+          row('acme/varies', { pricing: { completion: '-1' } }),
+        ],
+      }),
+    );
+    expect(entries.map((e) => [e.id, e.cost])).toEqual([
+      ['openrouter:x-ai/grok-4.7', 6],
+      ['openrouter:acme/varies', null],
+    ]);
+    expect(entries[0]!.effort).toEqual(['low', 'medium', 'high', 'xhigh']);
   });
 
   it('a non-2xx list is a named refusal: 401 invalid_input, 503 model_call_failed', async () => {

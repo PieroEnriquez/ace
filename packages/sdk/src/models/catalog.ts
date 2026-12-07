@@ -33,6 +33,9 @@ export interface CatalogEntry {
   context: number;
   /** Whether the model accepts tool definitions. */
   tools: boolean;
+  /** Whether the model enforces a JSON schema on its output natively.
+   *  Absent in a catalog written before the field existed: treated as no. */
+  structured?: boolean;
   /** Effort levels the model accepts; empty when it takes none. */
   effort: EffortLevel[];
   /** USD per million output tokens; null when no list carries a price. */
@@ -107,6 +110,7 @@ interface AnthropicModelRow {
   max_input_tokens?: number | null;
   capabilities?: {
     effort?: { supported?: boolean } & Partial<Record<EffortLevel, { supported?: boolean } | null>>;
+    structured_outputs?: { supported?: boolean } | null;
   } | null;
 }
 
@@ -119,7 +123,7 @@ export async function fetchAnthropicModels(
 ): Promise<CatalogEntry[]> {
   const json = (await getJson('anthropic', ANTHROPIC_MODELS_URL, {
     'x-api-key': apiKey,
-    'anthropic-version': '2023-06-01',
+    'anthropic-version': '2026-10-21',
   }, fetchImpl)) as { data?: AnthropicModelRow[] };
   return (json.data ?? []).map((row) => {
     const effortCaps = row.capabilities?.effort;
@@ -135,6 +139,7 @@ export async function fetchAnthropicModels(
       lifecycle: row.lifecycle ?? 'active',
       context: row.max_input_tokens ?? 0,
       tools: true,
+      structured: row.capabilities?.structured_outputs?.supported === true,
       effort,
       cost: null,
     };
@@ -148,10 +153,16 @@ interface OpenRouterModelRow {
   pricing?: { completion?: string };
   supported_parameters?: string[];
   expiration_date?: string | null;
+  alias_target?: string | null;
+  reasoning?: { supported_efforts?: string[] } | null;
 }
 
-/** GET /api/v1/models, public. Variants (`:batch`, `:free`, ...) are
- *  skipped: a class should resolve to the model, not a billing lane. */
+/** GET /api/v1/models, public. Only rows that name one model are kept: a
+ *  class should resolve to the model, not a billing lane (`:batch`,
+ *  `:free`, ...), not a rolling alias (`~vendor/family-latest`), and not a
+ *  router (`openrouter/auto`) that picks the model per request. Any of
+ *  those in the catalog would let the run log name something other than
+ *  the model that answered. */
 export async function fetchOpenRouterModels(
   fetchImpl: FetchLike = fetch,
   now: () => number = Date.now,
@@ -161,7 +172,8 @@ export async function fetchOpenRouterModels(
   };
   const out: CatalogEntry[] = [];
   for (const row of json.data ?? []) {
-    if (row.id.includes(':')) continue;
+    if (row.id.includes(':') || row.id.startsWith('~') || row.id.startsWith('openrouter/')) continue;
+    if (typeof row.alias_target === 'string') continue;
     const params = row.supported_parameters ?? [];
     const expired =
       typeof row.expiration_date === 'string' && new Date(row.expiration_date).getTime() < now();
@@ -174,11 +186,22 @@ export async function fetchOpenRouterModels(
       lifecycle: expired ? 'retired' : 'active',
       context: row.context_length ?? 0,
       tools: params.includes('tools'),
-      effort: params.includes('reasoning') ? [...EFFORT_LEVELS] : [],
-      cost: Number.isFinite(price) ? Math.round(price * 1e8) / 100 : null,
+      structured: params.includes('structured_outputs'),
+      effort: openRouterEffort(row, params),
+      // A negative price is OpenRouter's marker for "varies", not a price.
+      cost: Number.isFinite(price) && price >= 0 ? Math.round(price * 1e8) / 100 : null,
     });
   }
   return out;
+}
+
+/** The levels the row lists; a reasoning model that lists none is taken to
+ *  accept all five, since OpenRouter maps a level to the nearest one the
+ *  vendor has rather than refusing it. */
+function openRouterEffort(row: OpenRouterModelRow, params: readonly string[]): EffortLevel[] {
+  const listed = row.reasoning?.supported_efforts;
+  if (Array.isArray(listed)) return EFFORT_LEVELS.filter((level) => listed.includes(level));
+  return params.includes('reasoning') ? [...EFFORT_LEVELS] : [];
 }
 
 /** The OpenRouter id that serves the same Anthropic model: the trailing

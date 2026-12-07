@@ -8,11 +8,11 @@
 import { EngineError } from '../errors.js';
 import type { ModelsBlock } from '../models/classes.js';
 import type { Delegation } from './delegation-file.js';
-import type { ToolDefinition } from './tool-runtime.js';
+import type { LoadedTool } from './tool-process.js';
 import type { WorkflowFile } from './workflow-file.js';
 
 export type Kind =
-  | { type: 'route'; uri: string; scope: string[]; description: string; tool: ToolDefinition }
+  | { type: 'route'; uri: string; scope: string[]; description: string; tool: LoadedTool }
   | {
       type: 'workflow';
       uri: string;

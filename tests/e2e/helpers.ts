@@ -37,8 +37,7 @@ import {
   testReportsConnector,
 } from '../../packages/cli/dist/demo.js';
 import { createMcpServer } from '../../packages/cli/dist/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 
 const exec = promisify(execFile);
 

@@ -10,13 +10,15 @@
   },
   "scripts": {
     "typecheck": "tsc --build",
+    "lint": "oxlint --deny-warnings packages tests",
     "test": "vitest run",
-    "ci": "pnpm typecheck && pnpm test"
+    "ci": "pnpm typecheck && pnpm lint && pnpm test"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "@types/node": "^26.0.0",
-    "typescript": "^5.9.0",
-    "vitest": "^3.2.0"
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/node": "^26.6.11",
+    "oxlint": "^1.96.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

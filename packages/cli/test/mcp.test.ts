@@ -8,8 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import {
   Engine,
   FileIdentityHost,
@@ -117,6 +116,18 @@ describe('ace mcp', () => {
       'settle',
       'write',
     ]);
+    // A client may run a read-only tool without asking; nothing that drafts,
+    // settles, dispatches or answers may ever claim to be one.
+    expect(tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name).sort()).toEqual([
+      'diff',
+      'list_files',
+      'list_kinds',
+      'pending_asks',
+      'read',
+      'run_events',
+      'runs',
+      'search',
+    ]);
   });
 
   it('reads and lists as the connected principal — bob sees nothing alice-only', async () => {
@@ -196,8 +207,9 @@ describe('ace mcp', () => {
     expect(await engine.read('user:alice', 'qa/release-policy.md')).toBe(after);
     expect(await engine.draft('user:alice')).toEqual([]);
     const body = git('log', '-1', '--format=%B');
+    // the agent is named by what the client calls itself, unless the host names it
     expect(body).toContain('Asked-By: user:alice');
-    expect(body).toContain('Acted-By: user:alice');
+    expect(body).toContain('Acted-By: agent:test-agent (as user:alice)');
   });
 
   it('a tool claiming a scope its workspace cannot grant is refused at settle; the draft and HEAD stay put', async () => {

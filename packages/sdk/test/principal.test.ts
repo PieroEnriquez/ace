@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EngineError, formatPrincipal, parsePrincipal } from '../src/index.js';
+import { EngineError, actedBy, formatPrincipal, parsePrincipal } from '../src/index.js';
 
 describe('principal names', () => {
   it('parses the two v1 shapes', () => {
@@ -54,5 +54,15 @@ describe('principal names', () => {
       expect(err.hint.length).toBeGreaterThan(0);
       expect(err.toJSON()).toEqual({ code: err.code, message: err.message, hint: err.hint });
     }
+  });
+
+  it('actedBy names the machine beside the person it wears; a name that could forge a trailer is refused', () => {
+    expect(actedBy('user:alice', undefined)).toBe('user:alice');
+    expect(actedBy('user:alice', { agent: 'ignored-without-via' })).toBe('user:alice');
+    expect(actedBy('user:alice', { via: 'machine', agent: 'claude-code' })).toBe('agent:claude-code (as user:alice)');
+    expect(actedBy('user:alice', { via: 'machine' })).toBe('agent:unnamed (as user:alice)');
+    expect(() => actedBy('user:alice', { via: 'machine', agent: 'x\nActed-By: user:bob' })).toThrow(
+      expect.objectContaining({ code: 'invalid_input' }),
+    );
   });
 });

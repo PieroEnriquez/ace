@@ -13,7 +13,7 @@
  */
 
 import { EngineError, type LintError } from '../errors.js';
-import { parsePrincipal } from '../principal.js';
+import { actedBy, parsePrincipal } from '../principal.js';
 import type { ScopeSet } from '../scopes.js';
 import { boundaryFor, findBoundaries } from './boundaries.js';
 import type { ContentRepo } from './git.js';
@@ -34,6 +34,8 @@ export interface SettleInput {
    *  the same declaration resume takes. A delegation file is refused
    *  through a machine surface: an agent may not hand itself the ask. */
   via?: 'machine';
+  /** The machine's name, for the Acted-By trailer; only read with `via`. */
+  agent?: string;
 }
 
 export interface SettleDeps {
@@ -102,6 +104,7 @@ export async function settle(input: SettleInput, deps: SettleDeps): Promise<Sett
 
   if (stagedRels.length === 0) return { ok: true, sha: head, committed: [] };
 
+  const acted = actedBy(input.principal, input); // a bad agent name throws before anything is weighed
   const errors: LintError[] = [];
 
   // A conflicted file inside the staged scope blocks; one outside it is the
@@ -152,7 +155,7 @@ export async function settle(input: SettleInput, deps: SettleDeps): Promise<Sett
   if (errors.length > 0) return { ok: false, code: 'lint_failed', errors };
 
   const askedBy = input.askedBy ?? input.principal;
-  const message = `${input.message.trimEnd()}\n\nAsked-By: ${askedBy}\nActed-By: ${input.principal}`;
+  const message = `${input.message.trimEnd()}\n\nAsked-By: ${askedBy}\nActed-By: ${acted}`;
 
   let sha: string;
   try {

@@ -61,8 +61,8 @@ usage: ace [--as <user>] <command> [args]
   resume <askId> [-i '{json}']    answer a waiting ask
   inbox                           asks waiting on the current user, soonest-expiring first
   cancel <runId>                  cancel a run
-  rpc [--port <n>]                the engine's commands over HTTP (bearer = demo user id)
-  mcp                             the engine's commands over MCP stdio, acting as the current user
+  rpc [--port <n>] [--host <a>]   the engine's commands over HTTP, on loopback unless --host says otherwise
+  mcp [--agent <name>]            the engine's commands over MCP stdio, acting as the current user
 
 The repo is the current directory, or ACE_REPO when set. --as picks a demo
 user from the repo's user list (default: the first user; for init, the first
@@ -237,7 +237,7 @@ export async function run(argv: readonly string[], io: Io = consoleIo): Promise<
       case 'rpc':
         return await cmdRpc(args, as, io);
       case 'mcp':
-        return await cmdMcp(as, io);
+        return await cmdMcp(args, as, io);
       default:
         io.err(`unknown command: ${cmd}`);
         io.out(HELP);

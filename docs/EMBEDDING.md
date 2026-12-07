@@ -78,9 +78,11 @@ await engine.close();
 ## The model loop
 
 `ModelProvider.complete()` is called once per model turn; the full protocol
-(message echo format, the 8-turn cap, the single schema retry) is documented
+(the typed transcript, the step budget, the single schema retry) is documented
 on the interface itself in `packages/sdk/src/hosts.ts` — read that
-comment before writing an adapter. Every request names its model as
+comment before writing an adapter. A turn may ask for several tools at
+once; the engine runs them in order, hands every result back, and counts
+it as one turn of the step's budget. Every request names its model as
 `<provider>:<id>` and may carry an `effort` level: the engine resolved both
 from the step's selector, the workspace's `models:` block and the catalog
 on disk, and recorded the choice as an `agent.model_resolved` event before
@@ -93,7 +95,8 @@ whichever of `ANTHROPIC_API_KEY` and `OPENROUTER_API_KEY` are set, in the
 environment or in a `.env` at the checkout root; neither means the
 scripted demo. Those two are a host choice, and the
 one-method interface is how an embedder adds a third. Every agent step
-also gets the built-in `engine://read` tool — your model can read shared
+also gets three built-in tools, `engine://read`, `engine://list` and
+`engine://search` — your model can find and read shared
 and synced repo files the run's scopes (captured at dispatch) allow, never
 anyone's private draft, which is how a scripted model can still genuinely
 consult the policy it reasons about.
@@ -127,8 +130,8 @@ in-memory store demos fine and loses exactly that.
 | call | what it does |
 |---|---|
 | `read / write / delete / listFiles / search (principal, …)` | overlay access; reads are scope-gated, writes land in the caller's private draft |
-| `settle(input)` | the one write path: lint, then one fast-forward commit; `lint_failed` or `fast_forward_required` otherwise. `via: 'machine'` declares the surface, and a delegation file is then refused |
-| `resume(askId, answer, principal, { via?: 'machine' })` | answer an ask; a surface that is not a person says so with `via`, and a `humanOnly` ask then needs a delegation file from that user |
+| `settle(input)` | the one write path: lint, then one fast-forward commit; `lint_failed` or `fast_forward_required` otherwise. `via: 'machine'` declares the surface, and a delegation file is then refused; with it, `agent: '<name>'` puts `agent:<name> (as <principal>)` in the `Acted-By` trailer |
+| `resume(askId, answer, principal, { via?: 'machine', agent? })` | answer an ask; a surface that is not a person says so with `via`, and a `humanOnly` ask then needs a delegation file from that user. `dispatch` takes the same two fields, and both record them on the run |
 | `list(principal)` | the kinds that principal could dispatch (objects with `.uri`, `.description`, `.scope`) |
 | `asks(principal)` | that principal's pending asks — the inbox; the askId a human answers; `delegated` says a machine wearing the caller may answer it |
 | `draft(principal)` | the caller's staged files, each beside what HEAD holds (`conflicted` flags a HEAD change underneath) |

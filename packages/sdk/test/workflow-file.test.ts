@@ -333,6 +333,34 @@ ${model}
     expect(codes(errors)).toEqual(['workflow_invalid']);
     expect(errors[0]!.message).toContain('effort');
   });
+
+  it('a schema keyword the engine would not enforce is refused, on outputs and on asks, naming where', () => {
+    const output = agentWith('      model: { class: a }').replace(
+      'schema: {}',
+      'schema: { type: object, properties: { score: { type: number, minimum: 0 }, tags: { type: array, items: { pattern: x } } } }',
+    );
+    const refused = parse('wf', output);
+    expect(refused.workflow).toBeNull();
+    expect(codes(refused.errors)).toEqual(['workflow_invalid']);
+    expect(refused.errors[0]!.message).toContain('$.score: minimum');
+    expect(refused.errors[0]!.message).toContain('$.tags[]: pattern');
+
+    const ask = `name: wf
+description: d
+scope: []
+steps:
+  approve:
+    ask:
+      schema: { type: object, properties: { decision: { enum: [approve, reject] } }, oneOf: [] }
+`;
+    expect(parse('wf', ask).errors[0]!.message).toContain('$: oneOf');
+  });
+
+  it('a budget is whole positive numbers of turns and tokens', () => {
+    const ok = parse('wf', agentWith('      model: { class: a }\n      budget: { turns: 12, tokens: 200000 }'));
+    expect(ok.workflow!.steps[0]).toMatchObject({ budget: { turns: 12, tokens: 200000 } });
+    expect(codes(parse('wf', agentWith('      model: { class: a }\n      budget: { turns: 0 }')).errors)).toEqual(['workflow_invalid']);
+  });
 });
 
 describe('lintWorkflowFile', () => {

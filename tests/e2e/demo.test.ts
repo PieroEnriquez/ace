@@ -399,8 +399,9 @@ describe('the release-signoff demo storyboard', () => {
     expect(await engine.read(BOB, POLICY_PATH)).toBe(after); // shared now, for everyone
     const message = await lastCommitMessage(demo.repoDir);
     expect(message).toContain('release policy: agent clause');
+    // alice asked; an agent wearing her name did it, and git can tell the two apart
     expect(message).toContain('Asked-By: user:alice');
-    expect(message).toContain('Acted-By: user:alice');
+    expect(message).toMatch(/^Acted-By: agent:[a-z0-9-]+ \(as user:alice\)$/m);
   });
 
   it('⑭ a hallucinated scope is refused the same way a typo is: the rogue tool never lands, HEAD never moves', async () => {

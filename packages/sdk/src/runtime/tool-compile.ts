@@ -2,9 +2,10 @@
  * Compiles a tool source into a loadable module behind the import wall:
  * esbuild bundles the source with exactly two
  * resolvable specifiers — 'ace/tool' (the runtime module, bundled
- * in) and 'zod' — and refuses everything else. The loaded module is then
- * byte-checked against the source-text manifest: a module cannot lie about
- * its authority.
+ * in) and 'zod' — and refuses everything else. The bundle is then evaluated
+ * in a tool process (tool-process.ts), never in the engine, and what it
+ * exports is byte-checked against the source-text manifest: a module
+ * cannot lie about its authority.
  *
  * Output is keyed by sha256(source) in cacheDir; a cache hit skips the
  * build but never the manifest re-verification. Any esbuild failure —
@@ -17,10 +18,10 @@ import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { build, type Plugin } from 'esbuild';
 import { EngineError } from '../errors.js';
-import type { ToolDefinition } from './tool-runtime.js';
+import { askTool, loadedTool, type LoadedTool, type ToolFacts } from './tool-process.js';
 import { extractToolManifest } from './static-extract.js';
 
 export interface CompileOpts {
@@ -71,7 +72,7 @@ export async function compileTool(
   rel: string,
   source: string,
   opts: CompileOpts,
-): Promise<ToolDefinition> {
+): Promise<LoadedTool> {
   const { manifest, errors } = extractToolManifest(rel, source);
   if (errors.length > 0) {
     const first = errors[0]!;
@@ -120,16 +121,16 @@ export async function compileTool(
     await writeFile(outFile, bundled);
   }
 
-  let mod: Record<string, unknown>;
+  // The module is evaluated in a tool process, never here: settling a
+  // file is not yet permission to run it inside the engine.
+  let facts: ToolFacts;
   try {
-    mod = (await import(pathToFileURL(outFile).href)) as Record<string, unknown>;
+    facts = (await askTool(outFile, { op: 'describe' })) as ToolFacts;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    throw new EngineError(
-      'tool_shape',
-      `${rel} failed to evaluate: ${msg}`,
-      'The tool module must evaluate to a clean defineTool default export.',
-    );
+    if (e instanceof EngineError) {
+      throw new EngineError(e.code, `${rel}: ${e.message}`, e.hint);
+    }
+    throw e;
   }
 
   // Byte-check: the loaded module against what the source text claimed.
@@ -139,19 +140,18 @@ export async function compileTool(
       `${rel}: ${why} — a module cannot lie about its authority`,
       'Make the source literals and the exported object agree.',
     );
-  const def = mod['default'] as Record<string, unknown> | null | undefined;
-  if (typeof def !== 'object' || def === null) throw lie('the default export is not a tool object');
-  if (def['name'] !== manifest.name) {
+  if (!facts.isObject) throw lie('the default export is not a tool object');
+  if (facts.name !== manifest.name) {
     throw lie(
-      `source claims name ${JSON.stringify(manifest.name)} but the module exports ${JSON.stringify(def['name'])}`,
+      `source claims name ${JSON.stringify(manifest.name)} but the module exports ${JSON.stringify(facts.name)}`,
     );
   }
-  if (def['scope'] !== manifest.scope) {
+  if (facts.scope !== manifest.scope) {
     throw lie(
-      `source claims scope ${JSON.stringify(manifest.scope)} but the module exports ${JSON.stringify(def['scope'])}`,
+      `source claims scope ${JSON.stringify(manifest.scope)} but the module exports ${JSON.stringify(facts.scope)}`,
     );
   }
-  const clients = def['clients'];
+  const clients = facts.clients;
   if (
     !Array.isArray(clients) ||
     clients.length !== manifest.clients.length ||
@@ -161,15 +161,13 @@ export async function compileTool(
       `source claims clients ${JSON.stringify(manifest.clients)} but the module exports ${JSON.stringify(clients)}`,
     );
   }
-  const input = def['input'] as { safeParse?: unknown } | null | undefined;
-  if (
-    typeof def['run'] !== 'function' ||
-    typeof input !== 'object' ||
-    input === null ||
-    typeof input.safeParse !== 'function'
-  ) {
-    throw lie('the exported object is not a runnable tool definition');
-  }
+  if (!facts.runnable) throw lie('the exported object is not a runnable tool definition');
 
-  return def as unknown as ToolDefinition;
+  return loadedTool(outFile, {
+    ...facts,
+    name: manifest.name,
+    description: manifest.description,
+    scope: manifest.scope,
+    clients: manifest.clients,
+  });
 }

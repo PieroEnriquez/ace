@@ -18,6 +18,7 @@ import {
   type ModelSelector,
   type ModelsBlock,
 } from '../models/classes.js';
+import { unenforcedKeywords } from '../json-schema.js';
 import { findRefs, refIsValid } from './template.js';
 
 export type WorkflowStep =
@@ -30,6 +31,9 @@ export type WorkflowStep =
       effort?: Exclude<EffortLevel, 'max'>;
       prompt: string;
       tools: string[];
+      /** What the step may spend before it must answer; unset means the
+       *  engine's default turns and no token ceiling. */
+      budget?: { turns?: number; tokens?: number };
       output: { type: 'json_schema'; schema: object };
       depends: string[];
     }
@@ -89,6 +93,9 @@ const agentStepSchema = z.strictObject({
     effort: z.enum(EFFORT_LEVELS.filter((l) => l !== 'max') as [string, ...string[]]).optional(),
     prompt: z.string(),
     tools: z.array(z.string()).optional(),
+    budget: z
+      .strictObject({ turns: z.int().min(1).optional(), tokens: z.int().min(1).optional() })
+      .optional(),
     output: z.strictObject({ type: z.literal('json_schema'), schema: jsonObject }),
   }),
   depends: z.array(z.string()).optional(),
@@ -114,6 +121,14 @@ function zodErrors(rel: string, at: string, error: z.ZodError): LintError[] {
     return invalid(rel, `${where !== '' ? `${where}: ` : ''}${issue.message}`,
       'Match the workflow file shape: name, description, scope, optional trigger/inputs, steps.');
   });
+}
+
+/** A schema is a promise the engine keeps; a keyword it would not check is refused. */
+function schemaErrors(rel: string, where: string, schema: object): LintError[] {
+  const unenforced = unenforcedKeywords(schema);
+  if (unenforced.length === 0) return [];
+  return [invalid(rel, `${where} uses what the engine does not enforce: ${unenforced.join(', ')}`,
+    'Keep to type, properties, required, additionalProperties (true/false), enum, const and items; say the rest in the prompt.')];
 }
 
 function expiresAfterToMs(text: string): number {
@@ -195,6 +210,11 @@ function parseStep(
       });
       return null;
     }
+    const outputProblems = schemaErrors(rel, `step ${name}: agent.output.schema`, parsed.data.agent.output.schema);
+    if (outputProblems.length > 0) {
+      errors.push(...outputProblems);
+      return null;
+    }
     const step: WorkflowStep = {
       name,
       kind: 'agent',
@@ -207,12 +227,24 @@ function parseStep(
     if (parsed.data.agent.effort !== undefined) {
       step.effort = parsed.data.agent.effort as Exclude<EffortLevel, 'max'>;
     }
+    const budget = parsed.data.agent.budget;
+    if (budget !== undefined) {
+      step.budget = {
+        ...(budget.turns !== undefined ? { turns: budget.turns } : {}),
+        ...(budget.tokens !== undefined ? { tokens: budget.tokens } : {}),
+      };
+    }
     return step;
   }
 
   const parsed = askStepSchema.safeParse(raw);
   if (!parsed.success) {
     errors.push(...zodErrors(rel, `steps.${name}`, parsed.error));
+    return null;
+  }
+  const answerProblems = schemaErrors(rel, `step ${name}: ask.schema`, parsed.data.ask.schema);
+  if (answerProblems.length > 0) {
+    errors.push(...answerProblems);
     return null;
   }
   const step: WorkflowStep = {

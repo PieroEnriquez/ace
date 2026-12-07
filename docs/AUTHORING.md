@@ -137,7 +137,11 @@ export default defineTool({
     }
     // The check lives with the side effect: no workflow can route around it.
     if (decision !== 'approve') {
-      throw new Error(`close refused: the decision was ${JSON.stringify(decision)}`)
+      throw {
+        code: 'invalid_input',
+        message: `close refused: the decision was ${JSON.stringify(decision)}`,
+        hint: 'Nothing was closed. Dispatch again if the decision changes.',
+      }
     }
     ctx.log(`closing ${ticketId}`)
     return ctx.clients.tickets('close', { ticketId, reason })
@@ -158,6 +162,14 @@ executed:
   (`describe()` in the clients host). Calling a row not in `clients` is
   `client_not_allowlisted` at call time. The reference CLI exposes one
   row, `ci`; a `tickets` row is an embedding's business.
+- A tool runs in its own short-lived process, one per call, with no
+  files, no network and no environment. So what it takes, returns and
+  passes to a client must be plain JSON, and nothing in module scope
+  survives from one call to the next: keep state behind a client.
+- A tool that declines says so the way the engine does: throw
+  `{ code, message, hint }` and the run fails with exactly that. A bare
+  `Error` is reported as `tool_shape`, a broken tool, which is the wrong
+  thing to tell whoever answered "reject".
 - `scope` must be one of the workspace's declared scopes
   (`tool_scope_exceeds_workspace`).
 - Two tools or workflows resolving to one URI is `tool_collision`.
@@ -232,7 +244,7 @@ Each step is exactly one of three kinds:
 | kind | fields |
 |---|---|
 | `route` | `route: <ws>://<tool>`, `with: {…}` (templated arguments), `depends?` |
-| `agent` | `agent.model` (step 5), `agent.effort?` (`low`..`xhigh`), `agent.prompt`, `agent.tools?` (route URIs only; a workflow URI is `agent_tools_not_route`), `agent.output` (`type: json_schema` plus a schema), `depends?` |
+| `agent` | `agent.model` (step 5), `agent.effort?` (`low`..`xhigh`), `agent.prompt`, `agent.tools?` (route URIs only; a workflow URI is `agent_tools_not_route`), `agent.budget?` (`turns` and/or `tokens`, whole numbers; default 8 turns, no token ceiling), `agent.output` (`type: json_schema` plus a schema), `depends?` |
 | `ask` | `ask.schema` (what the answer must match), `ask.humanOnly?`, `ask.answerScope?` (defaults to the workflow's `scope`), `ask.expiresAfter?` (`<n>ms|s|m|h`; default 24h, a host option), `depends?` |
 
 Templates: `${{ inputs.<name> }}`, `${{ steps.<step>.output.<path> }}`
@@ -244,10 +256,22 @@ every reference must point at something declared
 What runs when you dispatch it:
 
 - **An agent step** resolves its model once (recorded as
-  `agent.model_resolved`), then loops: at most 8 model turns, a fixed
-  toolbox of the listed routes plus `engine://read`, every call checked
-  against the run's scopes, errors fed back to the model as data. The
-  output is validated against the schema with one retry.
+  `agent.model_resolved`), then loops inside its budget: a fixed
+  toolbox of the listed routes plus `engine://read`, `engine://list` and
+  `engine://search` over the files the run may see, every call checked
+  against the run's scopes, results and errors fed back to the model as
+  data, never as instructions. On the last turn of the budget the model
+  is told to answer with what it has; a tool call there fails the step.
+  The output is validated against the schema with one retry, and where
+  the catalog says the model enforces a schema the provider is handed it
+  too. Each `agent.model_call` event carries the tokens the call used.
+
+A schema, on an agent's `output` or on an `ask`, is a promise the engine
+keeps, so it may only say what the engine checks: `type`, `properties`,
+`required`, `additionalProperties` (true or false), `enum`, `const` and
+`items`, with `title` and `description` for the reader. Anything else
+(`minimum`, `pattern`, `oneOf`, …) is `workflow_invalid` at settle; say
+it in the prompt instead.
 - **An ask step** parks the run. The ask carries the step name, the
   schema, `answerScope`, `humanOnly` and an expiry, and it survives a
   process restart because it lives in the run store. `ace inbox` lists the
@@ -255,8 +279,9 @@ What runs when you dispatch it:
   -i '{…}'` answers it; a wrong principal is `scope_denied`, a second
   answer is `already_answered`, a late one is `ask_expired` and the run
   ends `expired`. With `humanOnly: true`, a `system:` principal and any
-  machine surface (`ace mcp` always, and an RPC caller that declares
-  itself one) are refused with `human_resume_only`, whoever they act for,
+  machine surface (`ace mcp` always, and every RPC caller whose body
+  does not say `via: "human"`) are refused with `human_resume_only`,
+  whoever they act for,
   unless the person it acts for has settled a delegation naming that
   step (see "Delegations" below). Every `ask.answered` event records
   `via: human` or `via: machine`, and the delegation path when one applied.
@@ -291,7 +316,7 @@ in advance, in text, for the asks they name and until a date:
 ```yaml
 # support/delegations/carol.yaml
 from: carol
-until: 2026-11-01T00:00:00Z
+until: 2027-06-01T00:00:00Z
 asks:
   - { kind: support://stale-ticket-close, step: decide }
 ```
@@ -441,7 +466,10 @@ settle again; nothing is retried for you. Drafts are private to the
 principal; no one, and no agent step, can read another principal's draft.
 
 Through `ace mcp` an agent does the same loop with the same verbs, as the
-user it runs for, and gets the same refusals.
+user it runs for, and gets the same refusals. Its commits say so:
+`Acted-By: agent:<name> (as user:<id>)`, where the name is `--agent
+<name>` if the host passed one and otherwise what the client calls
+itself.
 
 ## Running it
 
@@ -513,7 +541,7 @@ Run-time (thrown from `resume`, returned as `status: failed` from
 | `provider_not_configured` | the resolved model's provider has no key on this host |
 | `unknown_kind` | no route or workflow at that URI |
 | `scope_denied` | the caller lacks the kind's scope, the ask's `answerScope`, or a tool's scope inside a run |
-| `invalid_input` | input or answer does not match the schema, a bad JSON flag, a draft conflict, the agent's 8-turn cap or second schema miss, or a provider rejecting the request (bad key, unknown id) |
+| `invalid_input` | input or answer does not match the schema, a bad JSON flag, a draft conflict, an agent step out of budget or missing its schema twice, or a provider rejecting the request (bad key, unknown id) |
 | `invalid_principal` | not `user:<id>` or `system:<name>`; `grant:` is reserved and refused |
 | `client_not_allowlisted` | a tool called a client row outside its `clients` |
 | `human_resume_only` | a non-user principal answering a `humanOnly` ask, or a machine surface doing so without a live delegation from the user it wears |

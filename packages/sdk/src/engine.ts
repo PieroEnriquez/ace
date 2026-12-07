@@ -148,6 +148,7 @@ export class Engine {
       hosts: this.hosts,
       resolveScopes: this.resolveScopes,
       readFile: (scopes, rel) => this.gatedRead(AGENT_READ_PRINCIPAL, rel, scopes),
+      listFiles: (scopes) => this.gatedList(AGENT_READ_PRINCIPAL, scopes),
       loadCatalog: () => loadCatalog(this.catalogPath),
       askDefaultExpiryMs: opts.askDefaultExpiryMs ?? DEFAULT_ASK_EXPIRY_MS,
     });
@@ -256,7 +257,10 @@ export class Engine {
   }
 
   async listFiles(principal: string): Promise<string[]> {
-    const scopes = await this.resolveScopes(principal);
+    return this.gatedList(principal, await this.resolveScopes(principal));
+  }
+
+  private async gatedList(principal: string, scopes: ScopeSet): Promise<string[]> {
     const visible: string[] = [];
     for (const rel of await this.overlay.list(principal)) {
       const read = boundaryFor(rel, this.boundaries)?.contract.read;

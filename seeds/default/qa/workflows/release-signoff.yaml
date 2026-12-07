@@ -8,11 +8,12 @@ steps:
     agent:
       model: { class: execution }
       prompt: >
-        Use your read tool to read qa/release-policy.md, and weigh the latest
-        synced test report under qa/extracted/test-reports/ if one is
-        present. Recommend whether version ${{ inputs.version }} should ship.
-        Answer with JSON: recommendation (ship or hold) and summary (one
-        sentence citing the policy).
+        Read qa/release-policy.md. List qa/extracted/test-reports/ and read
+        every report there; a suite any of them shows failing or quarantined
+        counts against the release. Recommend whether version
+        ${{ inputs.version }} should ship. Answer with JSON: recommendation
+        (ship or hold) and summary (one sentence naming the policy rule and
+        the report that decided it).
       tools: []
       output:
         type: json_schema

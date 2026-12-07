@@ -2,12 +2,15 @@
 //
 // Routes: GET /files/<rel>, /list, /search?q=, /diff, /kinds, /asks, /runs,
 // /runs/<id>; PUT /files/<rel>; DELETE /files/<rel>; POST /dispatch, /resume,
-// /settle. Humans reach this surface through chat bots and machines reach it
-// directly, so a resume or a settle says which it is: `via: "machine"` in the body.
+// /settle. Machines reach this surface directly and people reach it through
+// a bot that stands in front of them, so a dispatch, a resume or a settle is
+// a machine's unless the body says `via: "human"`: the bot that knows a
+// person pressed the button is the one that may say so. A machine may add
+// `agent: "<name>"` to be recorded under its own name.
 
 import { Buffer } from 'node:buffer';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { EngineError, type Engine, type ResumeOptions } from '@ace-ai/sdk';
+import { EngineError, type Engine, type Surface } from '@ace-ai/sdk';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const BEARER = /^Bearer\s+([a-z0-9-]{1,64})$/;
@@ -16,6 +19,22 @@ interface ErrorEnvelope {
   code: string;
   message: string;
   hint: string;
+}
+
+// What the caller says it is. Silence is a machine: the declaration is what
+// keeps a machine out of a human-only ask, so it cannot be the default.
+function surfaceOf(body: Record<string, unknown>): Surface {
+  const via = body['via'];
+  const agent = body['agent'];
+  if ((via !== undefined && via !== 'human' && via !== 'machine') || (agent !== undefined && typeof agent !== 'string')) {
+    throw new EngineError(
+      'invalid_input',
+      '`via` is "human" or "machine", and `agent` is a string',
+      'Send via: "human" only from a surface a person operates; anything else is a machine, which may name itself in `agent`.',
+    );
+  }
+  if (via === 'human') return {};
+  return { via: 'machine', ...(agent !== undefined ? { agent } : {}) };
 }
 
 // HTTP status for an engine error code — 4xx always; never a 5xx mask.
@@ -205,19 +224,11 @@ async function handle(
         'POST {"message":"...","workspaces":["qa"]}.',
       );
     }
-    const via = body['via'];
-    if (via !== undefined && via !== 'machine') {
-      throw new EngineError(
-        'invalid_input',
-        '`via` can only be "machine"',
-        'Omit `via` when a person is settling; send "machine" when an agent is.',
-      );
-    }
     const result = await engine.settle({
       principal,
       workspaces,
       message,
-      ...(via === undefined ? {} : { via: 'machine' as const }),
+      ...surfaceOf(body),
       ...(files !== undefined ? { files } : {}),
     });
     sendJson(res, result.ok ? 200 : result.code === 'fast_forward_required' ? 409 : 422, result);
@@ -239,7 +250,7 @@ async function handle(
         'POST {"uri":"qa://approve-release","input":{...}}.',
       );
     }
-    sendJson(res, 200, await engine.dispatch(uri, body['input'] ?? {}, principal));
+    sendJson(res, 200, await engine.dispatch(uri, body['input'] ?? {}, principal, surfaceOf(body)));
     return;
   }
 
@@ -253,18 +264,7 @@ async function handle(
         'POST {"askId":"...","answer":{...}}; the askId came with the waiting dispatch.',
       );
     }
-    // A bogus `via` is refused rather than read as human: the surface's
-    // declaration is what keeps a machine out of a human-only ask.
-    const via = body['via'];
-    if (via !== undefined && via !== 'machine') {
-      throw new EngineError(
-        'invalid_input',
-        '`via` can only be "machine"',
-        'Omit `via` when a person is answering; send "machine" when an agent is.',
-      );
-    }
-    const opts: ResumeOptions = via === undefined ? {} : { via: 'machine' };
-    sendJson(res, 200, await engine.resume(askId, body['answer'] ?? {}, principal, opts));
+    sendJson(res, 200, await engine.resume(askId, body['answer'] ?? {}, principal, surfaceOf(body)));
     return;
   }
 

@@ -39,10 +39,17 @@ export interface ClientsHost {
   call(row: string, method: string, args: unknown, ctx: CallCtx): Promise<unknown>;
 }
 
-export interface ModelMsg {
-  role: 'user' | 'assistant';
-  content: string;
-}
+/** The transcript of one agent step, in the roles providers speak: what
+ *  the step asked, what the model returned, what a tool answered. A tool
+ *  result is never a user message — the model must be able to tell data it
+ *  fetched from an instruction it was given. */
+export type ModelMsg =
+  | { role: 'user'; content: string }
+  /** A turn exactly as complete() returned it, `replay` included. */
+  | { role: 'assistant'; turn: ModelTurn }
+  /** The result of the tool_call turn with the same callId: the tool's
+   *  output as JSON, or `{ code, message, hint }` when isError. */
+  | { role: 'tool'; callId: string; uri: string; content: string; isError: boolean };
 export interface ModelToolDef {
   uri: string;
   description: string;
@@ -60,28 +67,58 @@ export interface ModelRequest {
   tools?: ModelToolDef[];
   /** When set, the model must finish with an `output` turn matching it. */
   outputSchema?: object;
+  /** The catalog says this model enforces a JSON schema natively. Use the
+   *  provider's structured output when the schema can be expressed there;
+   *  the engine validates the output either way. */
+  structured?: boolean;
+  /** 'none' on the step's last turn: answer now, a tool call will not run. */
+  toolChoice?: 'none';
 }
-/** One model turn: either a tool call the engine executes and feeds back,
+export interface ModelUsage {
+  /** Everything the call read, cached or not. */
+  inputTokens: number;
+  /** Everything the call wrote, reasoning included. */
+  outputTokens: number;
+}
+export interface ModelToolCall {
+  uri: string;
+  input: unknown;
+  callId?: string;
+}
+/** One model turn: either tool calls the engine executes and feeds back,
  *  or the final output (validated against outputSchema by the engine). */
-export type ModelTurn =
-  | { kind: 'tool_call'; uri: string; input: unknown }
-  | { kind: 'output'; output: unknown };
+export type ModelTurn = (
+  | ({ kind: 'tool_call'; more?: ModelToolCall[] } & ModelToolCall)
+  | { kind: 'output'; output: unknown }
+) & {
+  /** What the call cost, when the provider says. Recorded on the run. */
+  usage?: ModelUsage;
+  /** The adapter's own copy of the provider's reply (reasoning blocks and
+   *  all), handed back untouched in the next request so the model keeps its
+   *  thread. The engine never reads it and never stores it. */
+  replay?: unknown;
+};
 /**
  * THE LOOP PROTOCOL (what an adapter must speak — the engine drives it):
- *   1. The engine calls complete() with the step prompt as the last user
+ *   1. The engine calls complete() with the step prompt as the first user
  *      message. Return a tool_call turn to use a tool, or an output turn to
- *      finish.
- *   2. After a tool_call, the engine calls complete() again with your call
- *      echoed as an assistant message (`JSON.stringify({ tool_call })`) and
- *      the result appended as a user message
- *      (`JSON.stringify({ uri, result })`). Tool errors come back the same
- *      way as `{ uri, error: { code, message, hint } }` — feed them to the
- *      model; they are data, not exceptions.
- *   3. At most 8 turns per agent step; exceeding the cap fails the step.
+ *      finish. A model that asks for several tools at once has the rest
+ *      in `more`; the engine runs them in the order given.
+ *   2. After a tool_call, the engine calls complete() again with your turn
+ *      appended as an assistant message and one tool message per call,
+ *      each carrying that call's callId (the engine names a call you did
+ *      not). Tool errors come back the same way with isError set — feed
+ *      them to the model; they are data, not exceptions.
+ *   3. A step has a budget: turns (8 unless the workflow says otherwise)
+ *      and, when the workflow sets one, tokens summed from `usage`. The
+ *      last turn arrives with `toolChoice: 'none'` and a user message
+ *      saying so; a tool call there fails the step.
  *   4. An output turn is validated against `outputSchema`; the FIRST
  *      mismatch is retried once (the validation errors arrive as one more
  *      user message), the second fails the step. Return the parsed object
  *      in `output`, never a JSON string.
+ *   5. A reply the model did not finish (refused, truncated) is a thrown
+ *      `model_call_failed` naming why — never an output turn.
  */
 export interface ModelProvider {
   complete(req: ModelRequest): Promise<ModelTurn>;

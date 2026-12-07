@@ -112,21 +112,20 @@ describe('ace rpc', () => {
     expect(await call('bob', 'GET', '/asks')).toEqual({ status: 200, body: { asks: [] } });
   });
 
-  it('a resume declared via:machine is refused on a human-only ask, which stays pending', async () => {
+  it('a resume is a machine\'s unless the surface says a person sent it: silence is refused on a human-only ask, which stays pending', async () => {
     const askId = await parkSignoff();
 
-    const refused = await call('alice', 'POST', '/resume', {
-      askId,
-      answer: { decision: 'approve' },
-      via: 'machine',
-    });
-    expect(refused.status).toBe(403);
-    expect(refused.body).toMatchObject({ code: 'human_resume_only' });
+    for (const declared of [{}, { via: 'machine', agent: 'release-bot' }]) {
+      const refused = await call('alice', 'POST', '/resume', { askId, answer: { decision: 'approve' }, ...declared });
+      expect(refused.status).toBe(403);
+      expect(refused.body).toMatchObject({ code: 'human_resume_only' });
+    }
+    expect((await call('alice', 'POST', '/resume', { askId, answer: {}, via: 'person' })).status).toBe(400);
 
     const inbox = (await call('alice', 'GET', '/asks')).body as { asks: { askId: string }[] };
     expect(inbox.asks.map((a) => a.askId)).toEqual([askId]);
 
-    const done = await call('alice', 'POST', '/resume', { askId, answer: { decision: 'approve' } });
+    const done = await call('alice', 'POST', '/resume', { askId, answer: { decision: 'approve' }, via: 'human' });
     expect(done.status).toBe(200);
     expect(done.body).toMatchObject({ status: 'done' });
   });

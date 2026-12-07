@@ -94,7 +94,7 @@ export function parseDelegationFile(
   const untilMs = Date.parse(parsed.data.until);
   if (Number.isNaN(untilMs)) {
     errors.push(invalid(rel, `until is not an ISO instant: ${JSON.stringify(parsed.data.until)}`,
-      'Write an absolute instant, e.g. 2026-10-21T00:00:00Z.'));
+      'Write an absolute instant in ISO 8601 with a zone, e.g. <year>-06-01T00:00:00Z.'));
   }
   for (const ask of parsed.data.asks) {
     const sep = ask.kind.indexOf('://');
